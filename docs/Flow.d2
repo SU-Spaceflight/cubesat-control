@@ -1,0 +1,45 @@
+Ground Station
+MCU
+Servo
+Sensors: {
+  style.multiple: true
+}
+OBC: {
+  Camera
+  Network Manager
+  Cubesat Control: {
+    Network Handler
+    Camera Feed
+    Arbiter
+    Servo Controller
+    Targeting Computer
+    Sensor Handlers: {
+      style.multiple: true
+    }
+  }
+}
+
+OBC.Cubesat Control.Network Handler -> Ground Station: Telemetry packets (JSON) {
+  style.stroke-dash: 3
+}
+Ground Station <-> OBC.Network Manager: Connection
+OBC.Camera -> Ground Station: Camera Feed (RTSP)
+OBC.Camera -> OBC.Cubesat Control.Camera Feed
+Ground Station -> OBC.Cubesat Control.Network Handler: Commands (JSON) & Network
+OBC.Cubesat Control.Network Handler -> OBC.Cubesat Control.Arbiter: Commands (JSON)
+OBC.Cubesat Control.Arbiter -> MCU: MCU Commands (Unknown format)
+OBC.Cubesat Control.Arbiter -> OBC.Cubesat Control.Servo Controller: Servo Commands
+OBC.Cubesat Control.Camera Feed -> OBC.Cubesat Control.Targeting Computer: Target Data
+OBC.Cubesat Control.Targeting Computer -> OBC.Cubesat Control.Arbiter: Servo + MCU Commands
+Sensors -> MCU
+Sensors -> OBC.Cubesat Control.Sensor Handlers
+OBC.Cubesat Control.Sensor Handlers -> OBC.Cubesat Control.Network Handler: Telemetry {
+  style.stroke-dash: 3
+}
+MCU -> OBC.Cubesat Control.Arbiter: Telemetry {
+  style.stroke-dash: 3
+}
+OBC.Cubesat Control.Arbiter -> OBC.Cubesat Control.Network Handler: Telemetry {
+  style.stroke-dash: 3
+}
+OBC.Cubesat Control.Servo Controller -> Servo
