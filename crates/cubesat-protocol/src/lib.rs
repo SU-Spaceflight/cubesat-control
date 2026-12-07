@@ -39,22 +39,31 @@ impl Point {
     }
 }
 
-/// System-level commands sent from Ground Control.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+/// System-level and payload safety commands sent from Ground Control.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemCommands {
     Ping,
     Reboot,
+    SetCvEnabled(bool),
+    SetLaserEnabled(bool),
 }
 
-/// Flight computer commands sent from Ground Control.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+/// Flight computer (ADCS) commands sent from Ground Control or OBC targeting.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub enum FlightComputerCommands {
     YawRight,
+    RelativeYaw { delta_deg: f32 },
 }
 
 /// Gimbal and targeting commands sent from Ground Control.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub enum GimbalCommands {
+    TrimPan(f32),
+    TrimTilt(f32),
+    SetPan(f32),
+    SetTilt(f32),
+    ManualOverride { pan: f32, tilt: f32 },
+    SetTrackingMode(bool),
 }
 
 /// Top-level command envelope routed by subsystem destination.
@@ -110,16 +119,30 @@ pub struct CameraData {
 }
 
 /// Encodes a message into a `postcard` byte vector.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Serialize`] if `postcard` serialization fails.
 pub fn encode_postcard<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
     postcard::to_allocvec(value).map_err(ProtocolError::from)
 }
 
 /// Decodes a message from a `postcard` byte slice.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Deserialize`] if `bytes` cannot be decoded as `T`.
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
     postcard::from_bytes(bytes).map_err(ProtocolError::Deserialize)
 }
 
 /// Encodes a message with a 4-byte big-endian length prefix for byte streams.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Serialize`] if serialization fails, [`ProtocolError::FrameTooLarge`]
+/// if the encoded payload exceeds `max_frame_bytes`, or [`ProtocolError::LengthOverflow`] if the
+/// payload length does not fit in a `u32`.
 pub fn encode_length_prefixed<T: Serialize>(
     value: &T,
     max_frame_bytes: usize,

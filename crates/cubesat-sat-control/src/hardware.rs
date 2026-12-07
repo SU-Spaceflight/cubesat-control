@@ -19,6 +19,7 @@ use cubesat_protocol::{CpuTempData, TelemetryData, TelemetryEnvelope};
 use image::{Rgb, RgbImage, imageops};
 use imageproc::drawing::draw_filled_circle_mut;
 use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
+#[cfg(feature = "enable_hardware")]
 use rppal::pwm::{Channel, Polarity, Pwm};
 use tokio::{
     sync::{mpsc, watch},
@@ -27,10 +28,7 @@ use tokio::{
 };
 use tracing::{debug, trace, warn};
 
-use crate::{
-    config::ServoConfig,
-    vision::RawFrame,
-};
+use crate::{config::ServoConfig, vision::RawFrame};
 
 pub fn mock_temperature_sensor() -> f64 {
     UnwrapErr(SysRng).random_range(20.0..100.0)
@@ -58,7 +56,13 @@ pub fn spawn_temperature_monitor(
             let temp = {
                 #[cfg(feature = "enable_hardware")]
                 {
-                    temperature_sensor().unwrap()
+                    match temperature_sensor() {
+                        Ok(val) => val,
+                        Err(e) => {
+                            warn!("Failed to read hardware temperature sensor: {e}");
+                            continue;
+                        }
+                    }
                 }
                 #[cfg(not(feature = "enable_hardware"))]
                 {
@@ -136,12 +140,14 @@ impl Servo for MockServo {
     }
 }
 
+#[cfg(feature = "enable_hardware")]
 pub struct PiServo {
     pwm: Pwm,
     config: ServoConfig,
     current_angle: f32,
 }
 
+#[cfg(feature = "enable_hardware")]
 impl PiServo {
     pub fn new(
         channel: Channel,
@@ -157,6 +163,7 @@ impl PiServo {
     }
 }
 
+#[cfg(feature = "enable_hardware")]
 impl Servo for PiServo {
     fn set_absolute(&mut self, angle: f32) -> Result<(), Box<dyn Error + Send + Sync>> {
         let clamped = angle.clamp(self.config.min_angle, self.config.max_angle);
@@ -220,7 +227,9 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
             let scale_x = 0.5f64.mul_add(tick_counter.sin().abs(), 0.5);
             let scale_y = 0.5f64.mul_add(tick_counter.cos().abs(), 0.5);
 
+            #[allow(clippy::cast_sign_loss)]
             let current_w = ((base_width * scale_x).max(1.0) as u32).min(canvas_width);
+            #[allow(clippy::cast_sign_loss)]
             let current_h = ((base_height * scale_y).max(1.0) as u32).min(canvas_height);
 
             x += dx;
@@ -238,7 +247,8 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
                 y = y.clamp(0, max_y);
             }
 
-            let mut canvas = RgbImage::from_pixel(canvas_width, canvas_height, Rgb([255, 255, 255]));
+            let mut canvas =
+                RgbImage::from_pixel(canvas_width, canvas_height, Rgb([255, 255, 255]));
 
             let squashed = imageops::resize(
                 &target_rgb,

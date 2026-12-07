@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use cubesat_protocol::{CommandEnvelope, GimbalCommands, TelemetryEnvelope};
 use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
-use cubesat_protocol::{CommandEnvelope, GimbalCommands, TelemetryEnvelope};
 
 use crate::arbiter::LocalCommand;
 use crate::config::NetworkConfig;
@@ -107,14 +107,15 @@ async fn read_frame<T: for<'de> Deserialize<'de>>(
         Err(e) => return Err(e.into()),
     }
 
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
     if len > MAX_FRAME_BYTES {
         bail!("Incoming postcard frame too large: {len} bytes");
     }
 
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;
-    let decoded = postcard::from_bytes::<T>(&buf).context("Failed to deserialize postcard frame")?;
+    let decoded =
+        postcard::from_bytes::<T>(&buf).context("Failed to deserialize postcard frame")?;
     Ok(Some(decoded))
 }
 
@@ -217,7 +218,8 @@ pub async fn run_quic_client(
 
         let cmd_conn = conn.clone();
         let cmd_tx = command_tx.clone();
-        let mut cmd_listener = tokio::spawn(async move { listen_uni_commands(cmd_conn, cmd_tx).await });
+        let mut cmd_listener =
+            tokio::spawn(async move { listen_uni_commands(cmd_conn, cmd_tx).await });
 
         loop {
             tokio::select! {
@@ -259,8 +261,28 @@ pub async fn run_quic_client(
 
 pub async fn handle_command(command: CommandEnvelope, arbiter_tx: &mpsc::Sender<LocalCommand>) {
     match command {
-        _ => {
-            debug!("Recieved command:\n\t{command:#?}");
+        CommandEnvelope::Gimbal(GimbalCommands::ManualOverride { pan, tilt }) => {
+            if let Err(e) = arbiter_tx
+                .send(LocalCommand::ManualOverride { pan, tilt })
+                .await
+            {
+                error!("Failed to forward manual override to Arbiter: {e}");
+            } else {
+                debug!("Forwarded Manual Override ({pan:.1}, {tilt:.1}) to Arbiter");
+            }
+        }
+        CommandEnvelope::Gimbal(GimbalCommands::SetTrackingMode(enabled)) => {
+            if let Err(e) = arbiter_tx
+                .send(LocalCommand::SetTrackingMode(enabled))
+                .await
+            {
+                error!("Failed to forward tracking mode to Arbiter: {e}");
+            } else {
+                info!("Forwarded Tracking Mode toggle ({enabled}) to Arbiter");
+            }
+        }
+        other => {
+            debug!("Received command:\n\t{other:#?}");
         }
     }
 }
