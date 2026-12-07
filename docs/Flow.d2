@@ -1,6 +1,7 @@
-Ground Station
-MCU
-Servo
+Ground Station: Ground Control (QUIC / postcard)
+MCU: Flight Computer MCU (CAN Planned)
+Servo: Vertical Gimbal Servo (PWM)
+Laser: Class 2 Red Laser (GPIO Interlock)
 Sensors: {
   style.multiple: true
 }
@@ -8,38 +9,39 @@ OBC: {
   Camera
   Network Manager
   Cubesat Control: {
-    Network Handler
+    QUIC Client
     Camera Feed
-    Arbiter
-    Servo Controller
+    CV Pipeline
     Targeting Computer
+    Arbiter
+    Servo & Laser Drivers
     Sensor Handlers: {
       style.multiple: true
     }
   }
 }
 
-OBC.Cubesat Control.Network Handler -> Ground Station: Telemetry packets (JSON) {
+OBC.Cubesat Control.QUIC Client -> Ground Station: Telemetry frames (QUIC / postcard) {
   style.stroke-dash: 3
 }
-Ground Station <-> OBC.Network Manager: Connection
-OBC.Camera -> Ground Station: Camera Feed (RTSP)
+Ground Station <-> OBC.Network Manager: Wi-Fi / QUIC Link
+OBC.Camera -> Ground Station: Video Stream (Separate / RTSP Planned)
 OBC.Camera -> OBC.Cubesat Control.Camera Feed
-Ground Station -> OBC.Cubesat Control.Network Handler: Commands (JSON) & Network
-OBC.Cubesat Control.Network Handler -> OBC.Cubesat Control.Arbiter: Commands (JSON)
-OBC.Cubesat Control.Arbiter -> MCU: MCU Commands (Unknown format)
-OBC.Cubesat Control.Arbiter -> OBC.Cubesat Control.Servo Controller: Servo Commands
-OBC.Cubesat Control.Camera Feed -> OBC.Cubesat Control.Targeting Computer: Target Data
-OBC.Cubesat Control.Targeting Computer -> OBC.Cubesat Control.Arbiter: Servo + MCU Commands
+OBC.Cubesat Control.Camera Feed -> OBC.Cubesat Control.CV Pipeline: RawFrame (watch)
+OBC.Cubesat Control.CV Pipeline -> OBC.Cubesat Control.Targeting Computer: CvOutput (watch)
+OBC.Cubesat Control.CV Pipeline -> OBC.Cubesat Control.QUIC Client: TargetingTelemetry (10s peek) {
+  style.stroke-dash: 3
+}
+Ground Station -> OBC.Cubesat Control.QUIC Client: CommandEnvelope (QUIC / postcard)
+OBC.Cubesat Control.QUIC Client -> OBC.Cubesat Control.Arbiter: LocalCommand (mpsc)
+OBC.Cubesat Control.Targeting Computer -> OBC.Cubesat Control.Arbiter: AutoTrim / AutoPointGeometric (mpsc)
+OBC.Cubesat Control.Arbiter -.-> OBC.Cubesat Control.CV Pipeline: cv_enabled (watch)
+OBC.Cubesat Control.Arbiter -> MCU: Relative Yaw / FlightComputerCommands
+OBC.Cubesat Control.Arbiter -> OBC.Cubesat Control.Servo & Laser Drivers: Servo Angle & Laser Arm/Safe
+OBC.Cubesat Control.Servo & Laser Drivers -> Servo
+OBC.Cubesat Control.Servo & Laser Drivers -> Laser
 Sensors -> MCU
 Sensors -> OBC.Cubesat Control.Sensor Handlers
-OBC.Cubesat Control.Sensor Handlers -> OBC.Cubesat Control.Network Handler: Telemetry {
+OBC.Cubesat Control.Sensor Handlers -> OBC.Cubesat Control.QUIC Client: TelemetryEnvelope (mpsc) {
   style.stroke-dash: 3
 }
-MCU -> OBC.Cubesat Control.Arbiter: Telemetry {
-  style.stroke-dash: 3
-}
-OBC.Cubesat Control.Arbiter -> OBC.Cubesat Control.Network Handler: Telemetry {
-  style.stroke-dash: 3
-}
-OBC.Cubesat Control.Servo Controller -> Servo

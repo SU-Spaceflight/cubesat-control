@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use cubesat_protocol::{CommandEnvelope, GimbalCommands, TelemetryEnvelope};
+use cubesat_protocol::{
+    CommandEnvelope, DEFAULT_MAX_FRAME_BYTES, GimbalCommands, SystemCommands, TelemetryEnvelope,
+    decode_postcard, encode_length_prefixed,
+};
 use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
@@ -15,8 +18,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::arbiter::LocalCommand;
 use crate::config::NetworkConfig;
-
-const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
@@ -86,14 +87,9 @@ fn build_client_config() -> Result<ClientConfig> {
 }
 
 async fn write_frame<T: Serialize + Sync>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
-    let payload = postcard::to_allocvec(msg).context("Failed to serialize postcard frame")?;
-    let len: u32 = payload
-        .len()
-        .try_into()
-        .context("Postcard frame exceeded u32 length")?;
-
-    send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&payload).await?;
+    let framed = encode_length_prefixed(msg, DEFAULT_MAX_FRAME_BYTES)
+        .context("Failed to encode length-prefixed postcard frame")?;
+    send.write_all(&framed).await?;
     Ok(())
 }
 
@@ -108,14 +104,13 @@ async fn read_frame<T: for<'de> Deserialize<'de>>(
     }
 
     let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
-    if len > MAX_FRAME_BYTES {
+    if len > DEFAULT_MAX_FRAME_BYTES {
         bail!("Incoming postcard frame too large: {len} bytes");
     }
 
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;
-    let decoded =
-        postcard::from_bytes::<T>(&buf).context("Failed to deserialize postcard frame")?;
+    let decoded = decode_postcard::<T>(&buf).context("Failed to deserialize postcard frame")?;
     Ok(Some(decoded))
 }
 
@@ -259,30 +254,106 @@ pub async fn run_quic_client(
     }
 }
 
+async fn forward_to_arbiter(arbiter_tx: &mpsc::Sender<LocalCommand>, cmd: LocalCommand) {
+    if let Err(e) = arbiter_tx.send(cmd).await {
+        error!("Failed to forward {cmd:?} to Arbiter: {e}");
+    } else {
+        debug!("Forwarded {cmd:?} to Arbiter");
+    }
+}
+
 pub async fn handle_command(command: CommandEnvelope, arbiter_tx: &mpsc::Sender<LocalCommand>) {
     match command {
+        CommandEnvelope::System(SystemCommands::Ping) => {
+            info!("Received Ping from GCS");
+        }
+        CommandEnvelope::System(SystemCommands::Reboot) => {
+            warn!("Received Reboot command from GCS");
+        }
+        CommandEnvelope::System(SystemCommands::SetCvEnabled(enabled)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::SetCvEnabled(enabled)).await;
+        }
+        CommandEnvelope::System(SystemCommands::SetLaserEnabled(enabled)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::SetLaserEnabled(enabled)).await;
+        }
+        CommandEnvelope::Flight(flight_cmd) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::Flight(flight_cmd)).await;
+        }
         CommandEnvelope::Gimbal(GimbalCommands::ManualOverride { pan, tilt }) => {
-            if let Err(e) = arbiter_tx
-                .send(LocalCommand::ManualOverride { pan, tilt })
-                .await
-            {
-                error!("Failed to forward manual override to Arbiter: {e}");
-            } else {
-                debug!("Forwarded Manual Override ({pan:.1}, {tilt:.1}) to Arbiter");
-            }
+            forward_to_arbiter(arbiter_tx, LocalCommand::ManualOverride { pan, tilt }).await;
         }
         CommandEnvelope::Gimbal(GimbalCommands::SetTrackingMode(enabled)) => {
-            if let Err(e) = arbiter_tx
-                .send(LocalCommand::SetTrackingMode(enabled))
-                .await
-            {
-                error!("Failed to forward tracking mode to Arbiter: {e}");
-            } else {
-                info!("Forwarded Tracking Mode toggle ({enabled}) to Arbiter");
-            }
+            forward_to_arbiter(arbiter_tx, LocalCommand::SetTrackingMode(enabled)).await;
         }
-        other => {
-            debug!("Received command:\n\t{other:#?}");
+        CommandEnvelope::Gimbal(GimbalCommands::SetPan(pan)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::SetPan(pan)).await;
+        }
+        CommandEnvelope::Gimbal(GimbalCommands::SetTilt(tilt)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::SetTilt(tilt)).await;
+        }
+        CommandEnvelope::Gimbal(GimbalCommands::TrimPan(delta)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::TrimPan(delta)).await;
+        }
+        CommandEnvelope::Gimbal(GimbalCommands::TrimTilt(delta)) => {
+            forward_to_arbiter(arbiter_tx, LocalCommand::TrimTilt(delta)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cubesat_protocol::{
+        CommandEnvelope, FlightComputerCommands, GimbalCommands, SystemCommands,
+    };
+    use tokio::sync::mpsc;
+
+    use super::handle_command;
+    use crate::arbiter::LocalCommand;
+
+    #[tokio::test]
+    async fn handle_command_routes_all_envelopes_to_arbiter() {
+        let (tx, mut rx) = mpsc::channel(16);
+
+        handle_command(CommandEnvelope::System(SystemCommands::Ping), &tx).await;
+        assert!(rx.try_recv().is_err());
+
+        let cases = [
+            (
+                CommandEnvelope::System(SystemCommands::SetLaserEnabled(true)),
+                LocalCommand::SetLaserEnabled(true),
+            ),
+            (
+                CommandEnvelope::System(SystemCommands::SetCvEnabled(false)),
+                LocalCommand::SetCvEnabled(false),
+            ),
+            (
+                CommandEnvelope::Flight(FlightComputerCommands::YawRight),
+                LocalCommand::Flight(FlightComputerCommands::YawRight),
+            ),
+            (
+                CommandEnvelope::Gimbal(GimbalCommands::ManualOverride {
+                    pan: 10.0,
+                    tilt: -5.0,
+                }),
+                LocalCommand::ManualOverride {
+                    pan: 10.0,
+                    tilt: -5.0,
+                },
+            ),
+            (
+                CommandEnvelope::Gimbal(GimbalCommands::SetTrackingMode(false)),
+                LocalCommand::SetTrackingMode(false),
+            ),
+            (
+                CommandEnvelope::Gimbal(GimbalCommands::TrimTilt(2.5)),
+                LocalCommand::TrimTilt(2.5),
+            ),
+        ];
+
+        for (envelope, expected) in cases {
+            handle_command(envelope, &tx).await;
+            let received = rx.recv().await.expect("arbiter command expected");
+            assert_eq!(received, expected);
         }
     }
 }

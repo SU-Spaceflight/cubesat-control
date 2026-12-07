@@ -1,170 +1,107 @@
 # CubeSat-Control
 
-A proof of concept satellite controller designed to run on a Raspberry Pi compute module 4. It parses comands, sends telemetry and uses a camera feed to manipulate a gimbal.
+Flight and ground control software workspace for a 3U CubeSat targeting and telemetry system designed to run on a Raspberry Pi Compute Module 4 (CM4).
 
-For a detailed implementation document, refer to [docs/SPEC.md](docs/SPEC.md).
+For architectural and protocol details, refer to [docs/SPEC.md](docs/SPEC.md).
 
-To use the githooks provided, run `git config core.hooksPath .githooks`.
+To enable the repository pre-commit hook (`rustfmt` + zero-warning `clippy`), run:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+## Workspace Crates
+
+- **`crates/cubesat-protocol`** — Shared wire types (`TelemetryEnvelope`, `CommandEnvelope`, `SystemCommands`, `FlightComputerCommands`, `GimbalCommands`) and length-prefixed `postcard` codecs.
+- **`crates/cubesat-sat-control`** — On-Board Computer (OBC) controller: pure-Rust computer vision (concentric-ellipse bullseye detection with QR planar-homography confirmation/backup), PID + geometric targeting loop, command arbiter with laser-OFF startup safety interlock, hardware/mock abstractions, and `quinn` QUIC client.
+- **`crates/cubesat-ground-control`** — Ground Control Station crate (in development).
 
 ## Prerequisites & Dependencies
 
 ### Option A: Nix (Recommended)
 
-A `flake.nix` is provided with pre-configured Rust toolchains, OpenCV, Clang, mold, and cross-compilation headers:
+[flake.nix](flake.nix) provides a reproducible development shell and static `musl` binary derivations for both `x86_64-linux` and `aarch64-linux` (no system OpenCV, Clang, or C++ runtime libraries required):
 
 ```bash
 nix develop
 ```
 
-### Option B: Native Installation
+### Option B: Native Rust Toolchain
 
-Ensure the following packages and libraries are available in your system path:
+Because computer vision and QUIC transport are implemented in pure Rust (`image`, `imageproc`, `nalgebra`, `rqrr`, `quinn`, `rustls`/`ring`), only a modern Rust toolchain (Edition 2024 / nightly or stable supporting Edition 2024) and basic C compiler (`cc` for `ring`) are required.
 
-- **Rust:** Stable toolchain
-- **OpenCV 4.x:** Development headers and runtime (`libopencv-dev`)
-- **Clang/LLVM:** Required by `rust-bindgen` (`libclang-dev`)
-- **Build tools:** `pkg-config`, `cmake`
-- **Python 3.10+:** For the mock Ground Control server (`websockets`)
+## Running & Testing Locally
 
-## Quick Start With Nix
-
-In terminal 1:
+Run the full workspace test suite:
 
 ```bash
-python test_server.py
+cargo test --workspace
 ```
 
-In terminal 2:
+Run the satellite controller in simulated bench mode (uses a 3D planar-distorted simulated wall target 2m away with cyclic red laser dropouts and mock servos/laser/flight-computer):
 
 ```bash
-# Standard run
-cargo run --release
+# Standard run (from workspace root)
+cargo run -p cubesat-sat-control --release
 
-# Run with increased logging verbosity
-RUST_LOG=debug cargo run --release # Or
-RUST_LOG=trace cargo run --release
+# Run with verbose logging
+RUST_LOG=debug cargo run -p cubesat-sat-control --release
+RUST_LOG=trace cargo run -p cubesat-sat-control --release
 ```
 
-Logs are mirrored in daily rotating files in `./log/flight_system.log.*` at `debug` level, while standard console output adheres to `RUST_LOG` (defaults to `info`).
+Logs are mirrored to daily rotating files in `./log/*.flight_system.log` at `debug` level, while console output follows `RUST_LOG` (defaulting to `info`).
 
-## Quick Start Without Nix
-
-The satellite client expects an active WebSocket server at `ws://127.0.0.1:8080`:
-
-In terminal 1:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip -r requirements.txt
-
-python3 test_server.py
-```
-
-In terminal 2:
-
-```bash
-# Standard run
-cargo run --release
-
-# Run with increased logging verbosity
-RUST_LOG=debug cargo run --release # Or
-RUST_LOG=trace cargo run --release
-```
-
-Logs are mirrored in daily rotating files in `./log/flight_system.log.*` at `debug` level, while standard console output adheres to `RUST_LOG` (defaults to `info`).
+> [!IMPORTANT]
+> **Laser Safety Default:** On startup, the laser GPIO interlock defaults to **`OFF`** (`default_enabled = false`) so the laser remains strictly unpowered during pre-mission State of Health checks until an explicit `SetLaserEnabled(true)` command is received.
 
 ## Configuration
 
-Possible configuration values are defined in [config.rs](src/config.rs). Default values are defined in [config/config.toml](config/config.toml). Each configuration value can be overridden when running the program.
+Configuration types are defined in [crates/cubesat-sat-control/src/config.rs](crates/cubesat-sat-control/src/config.rs), with compiled-in defaults in [crates/cubesat-sat-control/config/config.toml](crates/cubesat-sat-control/config/config.toml).
 
-For example, here is how to change the IP of the GC that the satellite tries to connect to.
+Configuration layers are merged in order (later layers override earlier ones):
+1. Compiled-in defaults (`crates/cubesat-sat-control/config/config.toml`)
+2. Optional local `config/config.toml` file
+3. Optional custom file path set via `SAT_CONFIG_PATH=/path/to/config.toml`
+4. Environment variables prefixed with `SAT__`
+
+Example override of Ground Control IP and port:
 
 ```bash
-SAT__NETWORK__GROUND_STATION_IP="192.168.1.100" cargo run -r
+SAT__NETWORK__GROUND_STATION_IP="192.168.1.100" SAT__NETWORK__TELEMETRY_PORT="8080" \
+  cargo run -p cubesat-sat-control --release
 ```
-
-> [!NOTE]
-> `.env` support coming soon!
 
 ## Debugging CV & Recording Video
 
-To dump processed OpenCV frames with detected centroid overlays:
+To write annotated CV debug frames (green/amber bullseye marker, orange QR fiducial cross, cyan laser ring) to `./debug_frames/`:
 
 ```bash
-cargo run --release --features "save_debug_frames"
+cargo run -p cubesat-sat-control --release --features save_debug_frames
 ```
 
-Render the generated frames into an MP4 video using `ffmpeg`:
+Render captured frames into an MP4 video with `ffmpeg`:
 
 ```bash
 ffmpeg -framerate 30 -i debug_frames/frame_%05d.jpg -c:v libx264 -pix_fmt yuv420p cv_tracking_output.mp4
 ```
 
-## Cross-Compilation for Raspberry Pi 4
+## Static `musl` Builds & Raspberry Pi CM4 Deployment
 
-> [!NOTE]
-> I have only tested these steps on my machine as of writing this. The steps should be similar for non-NixOS machines, but may differ (maybe easier, maybe not).
-
-For cross-compilation I am using [cross-rs](https://github.com/cross-rs/cross) which creates a docker container that the code is compiled in. In this case, it will create a debian docker environment and cross-compile within it to make use of Debians available arm64 packages. [Dockerfile.cross](Dockerfile.cross) is the used configuration file for cross-rs.
-
-### Steps for cross-compilation
-
-Creates the docker container, installs dependencies and compiles within it. Docker or Podman is required.
+Static zero-dependency Linux binaries can be built directly via Nix from an `x86_64-linux` or `aarch64-linux` host:
 
 ```bash
-cross build --target aarch64-unknown-linux-gnu --release --features old_cv
+# Native static musl binary (mock hardware)
+nix build .#cubesat-sat-control
+
+# Cross-compiled aarch64 static musl binary (mock hardware, for simulation on ARM)
+nix build .#cubesat-sat-control-aarch64
+
+# Cross-compiled aarch64 static musl binary WITH Raspberry Pi hardware support (rppal PWM/GPIO + thermal sysfs)
+nix build .#cubesat-sat-control-rpi
 ```
 
-Assuming that it compiled with no issues, just running the binary on the Pi likely will not work as the linked libraries are not available or are not the correct version.
-
-Collect all the libraries (minus a few exceptions) within the docker environment and place them within ./lib:
+Because the output binary in `./result/bin/cubesat-sat-control` is statically linked against `musl` and embeds default configuration, deploying to the Raspberry Pi CM4 requires copying only the single binary:
 
 ```bash
-docker run --rm -v "$PWD/lib:/out" cubesat-cross-image bash -c " \
-  find / -name '*.so*' 2>/dev/null | while read lib; do \
-    if file -L \"\$lib\" 2>/dev/null | grep -q 'aarch64'; then \
-      cp -L \"\$lib\" /out/ 2>/dev/null || true; \
-    fi; \
-  done; \
-  rm -f /out/libc.so* /out/libm.so* /out/libpthread.so* /out/libdl.so* /out/librt.so* /out/libresolv.so* /out/ld-linux-*.so* \
-"
+scp ./result/bin/cubesat-sat-control pi@{PI-IP-ADDRESS}:~/cubesat-sat-control
 ```
-
-After that, copy the following to the raspberry Pi:
-
-```
-./target/aarch64-unknown-linux-gnu/release/cubesat-control
-./lib
-```
-
-[rsync](https://github.com/RsyncProject/rsync) example:
-
-```bash
-rsync -avzP lib target/aarch64-unknown-linux-gnu/release/cubesat-control {IP-ADDRESS}:~/
-```
-
-This will place all the files in the Pi's home directory.
-
-To run the program, you need to tell the program where to find the libraries, so run it with this environment variable:
-
-```
-LD_LIBRARY_PATH=./lib ./cubesat-control
-```
-
-### File size
-
-The lib directory is quite large (>2GB for me). You can reduce the size by first stripping out all of the useless metadata and debug symbols using strip.
-
-```bash
-strip --strip-unneeded lib/*.so* 2>/dev/null || true
-```
-
-You can also remove un-needed libraries (since copying all of them leads to many that are never used being copied).
-
-```bash
-mkdir lib-slim
-LD_LIBRARY_PATH=./lib ldd ./cubesat-control | grep '=> ./lib/' | awk '{print $3}' | xargs -I {} cp {} lib-slim/
-```
-
-I would recommend running the program with `LD_LIBRARY_PATH` set to `./lib-slim` to see if the program loads any libraries during runtime (which wouldn't be caught by ldd). If any are required, copy them over from `./lib`. You can then remove `./lib` and rename `./lib-slim` to `./lib`.

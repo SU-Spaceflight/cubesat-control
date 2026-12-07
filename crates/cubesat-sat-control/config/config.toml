@@ -6,23 +6,27 @@ telemetry_port = 8080
 pin = 18
 min_angle = -90.0
 max_angle = 90.0
-min_pulse_ms = 1
-max_pulse_ms = 2
+min_pulse_ms = 1.0
+max_pulse_ms = 2.0
 
 [hardware.tilt_servo]
 pin = 19
 min_angle = -90.0
 max_angle = 90.0
-min_pulse_ms = 1
-max_pulse_ms = 2
+min_pulse_ms = 1.0
+max_pulse_ms = 2.0
 
-[control.pan_servo]
+[hardware.laser]
+pin = 17
+default_enabled = false
+
+[control.pan_pid]
 kp = 0.02
 ki = 0.001
 kd = 0.005
 integral_limit = 5.0
 
-[control.tilt_servo]
+[control.tilt_pid]
 kp = 0.02
 ki = 0.001
 kd = 0.005

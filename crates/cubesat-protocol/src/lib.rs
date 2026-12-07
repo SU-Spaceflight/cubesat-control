@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn rejects_oversized_frame() {
         let cmd = CommandEnvelope::Flight(FlightComputerCommands::YawRight);
-        let err = encode_length_prefixed(&cmd, 2).unwrap_err();
-        assert!(matches!(err, ProtocolError::FrameTooLarge { max: 2, .. }));
+        let err = encode_length_prefixed(&cmd, 1).unwrap_err();
+        assert!(matches!(err, ProtocolError::FrameTooLarge { max: 1, .. }));
     }
 }

@@ -1,7 +1,9 @@
-//! Functionality for interfacing with hardware devices.
+//! Functionality for interfacing with hardware devices and simulated bench equivalents.
 
 #![allow(
     clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
     clippy::as_conversions,
     clippy::cast_possible_wrap,
     clippy::arithmetic_side_effects,
@@ -11,24 +13,34 @@
 use std::{
     error::Error,
     fs, io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use cubesat_protocol::{CpuTempData, TelemetryData, TelemetryEnvelope};
-use image::{Rgb, RgbImage, imageops};
+use cubesat_protocol::{CpuTempData, FlightComputerCommands, TelemetryData, TelemetryEnvelope};
+use image::{DynamicImage, Rgb, RgbImage};
 use imageproc::drawing::draw_filled_circle_mut;
+use nalgebra::{Matrix3, Rotation3, Vector3};
 use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
 #[cfg(feature = "enable_hardware")]
-use rppal::pwm::{Channel, Polarity, Pwm};
+use rppal::{
+    gpio::{Gpio, OutputPin},
+    pwm::{Channel, Polarity, Pwm},
+};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
     time,
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
-use crate::{config::ServoConfig, vision::RawFrame};
+use crate::{
+    config::{LaserConfig, ServoConfig},
+    vision::RawFrame,
+};
+
+const EMBEDDED_TARGET_PNG: &[u8] = include_bytes!("../target.png");
 
 pub fn mock_temperature_sensor() -> f64 {
     UnwrapErr(SysRng).random_range(20.0..100.0)
@@ -196,67 +208,388 @@ impl Servo for PiServo {
     }
 }
 
-pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> JoinHandle<()> {
-    let Ok(loaded) = image::open(test_image_path) else {
-        warn!("Failed to load static test image at {test_image_path}");
-        return tokio::spawn(async {});
-    };
-    let target_rgb = loaded.to_rgb8();
+/// Hardware abstraction for the Class 2 red dot laser GPIO switch.
+///
+/// Must default to `OFF` during startup and the pre-mission State of Health check.
+pub trait Laser: Send {
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), Box<dyn Error + Send + Sync>>;
+    fn is_enabled(&self) -> bool;
+}
 
-    let base_width = f64::from(target_rgb.width());
-    let base_height = f64::from(target_rgb.height());
+pub struct MockLaser {
+    pin: u8,
+    enabled: bool,
+}
+
+impl MockLaser {
+    #[must_use]
+    pub fn new(config: LaserConfig) -> Self {
+        info!(
+            "Initializing mock laser on GPIO {} (initial state: {})",
+            config.pin,
+            if config.default_enabled { "ON" } else { "OFF" }
+        );
+        Self {
+            pin: config.pin,
+            enabled: config.default_enabled,
+        }
+    }
+}
+
+impl Laser for MockLaser {
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            info!(
+                "Mock laser on GPIO {} -> {}",
+                self.pin,
+                if enabled { "ON" } else { "OFF" }
+            );
+        }
+        Ok(())
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+#[cfg(feature = "enable_hardware")]
+pub struct PiLaser {
+    output_pin: OutputPin,
+    pin_num: u8,
+    enabled: bool,
+}
+
+#[cfg(feature = "enable_hardware")]
+impl PiLaser {
+    pub fn new(config: LaserConfig) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let gpio = Gpio::new()?;
+        let pin = gpio.get(config.pin)?;
+        let output_pin = if config.default_enabled {
+            pin.into_output_high()
+        } else {
+            pin.into_output_low()
+        };
+        info!(
+            "Initialized hardware laser on GPIO {} (initial state: {})",
+            config.pin,
+            if config.default_enabled { "ON" } else { "OFF" }
+        );
+        Ok(Self {
+            output_pin,
+            pin_num: config.pin,
+            enabled: config.default_enabled,
+        })
+    }
+}
+
+#[cfg(feature = "enable_hardware")]
+impl Laser for PiLaser {
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if enabled {
+            self.output_pin.set_high();
+        } else {
+            self.output_pin.set_low();
+        }
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            info!(
+                "Hardware laser on GPIO {} -> {}",
+                self.pin_num,
+                if enabled { "ON" } else { "OFF" }
+            );
+        }
+        Ok(())
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Inter-board link to the Flight Computer (Command MCU) for horizontal attitude control.
+pub trait FlightComputer: Send {
+    fn send_command(
+        &mut self,
+        cmd: FlightComputerCommands,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+}
+
+#[derive(Default)]
+pub struct MockFlightComputer {
+    accumulated_yaw_deg: f32,
+}
+
+impl MockFlightComputer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            accumulated_yaw_deg: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn accumulated_yaw_deg(&self) -> f32 {
+        self.accumulated_yaw_deg
+    }
+}
+
+impl FlightComputer for MockFlightComputer {
+    fn send_command(
+        &mut self,
+        cmd: FlightComputerCommands,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match cmd {
+            FlightComputerCommands::RelativeYaw { delta_deg } => {
+                self.accumulated_yaw_deg += delta_deg;
+                trace!(
+                    "FC relative yaw command: {delta_deg:+.2}° (cumulative: {:+.2}°)",
+                    self.accumulated_yaw_deg
+                );
+            }
+            FlightComputerCommands::YawRight => {
+                self.accumulated_yaw_deg += 5.0;
+                info!("Forwarded manual YawRight command to Flight Computer");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Converts a `DynamicImage` into an `RgbImage` by alpha-compositing transparent pixels onto white.
+#[must_use]
+pub fn decode_rgba_over_white(img: &DynamicImage) -> RgbImage {
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut rgb = RgbImage::new(width, height);
+    for (px_x, px_y, px) in rgba.enumerate_pixels() {
+        let [red, green, blue, alpha_u8] = px.0;
+        let alpha = u16::from(alpha_u8);
+        let inv = 255_u16.saturating_sub(alpha);
+        let blend = |chan: u8| -> u8 { ((u16::from(chan) * alpha + 255_u16 * inv) / 255) as u8 };
+        rgb.put_pixel(px_x, px_y, Rgb([blend(red), blend(green), blend(blue)]));
+    }
+    rgb
+}
+
+/// Loads the target image from `test_image_path` if it exists on disk, falling back to the
+/// compiled-in `target.png`.
+pub fn load_target_image(test_image_path: &str) -> Result<RgbImage, image::ImageError> {
+    let candidates = [
+        test_image_path,
+        "crates/cubesat-sat-control/target.png",
+        "target.png",
+    ];
+    for candidate in candidates {
+        if !candidate.is_empty()
+            && Path::new(candidate).exists()
+            && let Ok(img) = image::open(candidate)
+        {
+            return Ok(decode_rgba_over_white(&img));
+        }
+    }
+    let embedded = image::load_from_memory(EMBEDDED_TARGET_PNG)?;
+    Ok(decode_rgba_over_white(&embedded))
+}
+
+/// Parameters describing the 3D position and orientation of the flat target card on a wall 2m away.
+#[derive(Debug, Clone, Copy)]
+pub struct WallTargetPose {
+    /// Horizontal offset along the wall in meters (`+X` right).
+    pub x_m: f64,
+    /// Vertical offset on the wall in meters (`-Y` above camera centerline, `+Y` below).
+    pub y_m: f64,
+    /// Distance from camera to wall plane center in meters (nominally `2.0`).
+    pub wall_distance_m: f64,
+    /// Physical side length of the square target card in meters.
+    pub card_size_m: f64,
+    /// Yaw angle of the wall normal relative to the camera optical axis in radians (induces horizontal foreshortening).
+    pub wall_yaw_rad: f64,
+    /// Pitch angle of the wall normal relative to the camera optical axis in radians (induces vertical foreshortening).
+    pub wall_pitch_rad: f64,
+    /// Roll angle of the suspended `CubeSat` relative to the wall horizon in radians.
+    pub camera_roll_rad: f64,
+}
+
+fn bilerp_channel(c00: u8, c10: u8, c01: u8, c11: u8, fx: f64, fy: f64) -> u8 {
+    let top = f64::from(c00).mul_add(1.0 - fx, f64::from(c10) * fx);
+    let bot = f64::from(c01).mul_add(1.0 - fx, f64::from(c11) * fx);
+    top.mul_add(1.0 - fy, bot * fy).round().clamp(0.0, 255.0) as u8
+}
+
+/// Projects `target_rgb` onto a `canvas_width x canvas_height` pinhole camera image using an exact
+/// 3D-to-2D planar homography for a target mounted on a flat wall.
+///
+/// Returns the rendered canvas and the exact projected pixel coordinate `(u, v)` of a given
+/// texture point `tex_point` (e.g., the bullseye center).
+#[must_use]
+pub fn render_planar_wall_frame(
+    target_rgb: &RgbImage,
+    canvas_width: u32,
+    canvas_height: u32,
+    diagonal_fov_deg: f64,
+    pose: &WallTargetPose,
+    tex_point: (f64, f64),
+) -> (RgbImage, (f32, f32)) {
+    let mut canvas = RgbImage::from_pixel(canvas_width, canvas_height, Rgb([255, 255, 255]));
+    let tex_w = f64::from(target_rgb.width());
+    let tex_h = f64::from(target_rgb.height());
+
+    let w_f = f64::from(canvas_width);
+    let h_f = f64::from(canvas_height);
+    let cx = w_f * 0.5;
+    let cy = h_f * 0.5;
+    let half_diag = 0.5 * w_f.hypot(h_f);
+    let focal_px = half_diag / (0.5 * diagonal_fov_deg.to_radians()).tan();
+
+    let k_mat = Matrix3::new(focal_px, 0.0, cx, 0.0, focal_px, cy, 0.0, 0.0, 1.0);
+
+    let rot =
+        Rotation3::from_euler_angles(pose.wall_pitch_rad, pose.wall_yaw_rad, pose.camera_roll_rad);
+    let e_x = rot * Vector3::new(1.0, 0.0, 0.0);
+    let e_y = rot * Vector3::new(0.0, 1.0, 0.0);
+    let center_3d = Vector3::new(0.0, 0.0, pose.wall_distance_m) + e_x * pose.x_m + e_y * pose.y_m;
+
+    let scale_u = pose.card_size_m / tex_w.max(1.0);
+    let scale_v = pose.card_size_m / tex_h.max(1.0);
+    let top_left_3d = center_3d - e_x * (0.5 * pose.card_size_m) - e_y * (0.5 * pose.card_size_m);
+
+    let col1 = e_x * scale_u;
+    let col2 = e_y * scale_v;
+    let col3 = top_left_3d;
+
+    let homography = k_mat * Matrix3::from_columns(&[col1, col2, col3]);
+
+    let project = |u_t: f64, v_t: f64| -> (f64, f64) {
+        let p = homography * Vector3::new(u_t, v_t, 1.0);
+        let z = p.z.max(1e-6);
+        (p.x / z, p.y / z)
+    };
+
+    let corners = [
+        project(0.0, 0.0),
+        project(tex_w, 0.0),
+        project(tex_w, tex_h),
+        project(0.0, tex_h),
+    ];
+
+    let min_x = corners
+        .iter()
+        .map(|c| c.0.floor())
+        .fold(f64::INFINITY, f64::min)
+        .clamp(0.0, w_f - 1.0) as u32;
+    let max_x = corners
+        .iter()
+        .map(|c| c.0.ceil())
+        .fold(f64::NEG_INFINITY, f64::max)
+        .clamp(0.0, w_f - 1.0) as u32;
+    let min_y = corners
+        .iter()
+        .map(|c| c.1.floor())
+        .fold(f64::INFINITY, f64::min)
+        .clamp(0.0, h_f - 1.0) as u32;
+    let max_y = corners
+        .iter()
+        .map(|c| c.1.ceil())
+        .fold(f64::NEG_INFINITY, f64::max)
+        .clamp(0.0, h_f - 1.0) as u32;
+
+    if let Some(h_inv) = homography.try_inverse() {
+        let tex_limit_x = target_rgb.width().saturating_sub(1);
+        let tex_limit_y = target_rgb.height().saturating_sub(1);
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let q = h_inv * Vector3::new(f64::from(px) + 0.5, f64::from(py) + 0.5, 1.0);
+                if q.z <= 1e-6 {
+                    continue;
+                }
+                let tu = q.x / q.z;
+                let tv = q.y / q.z;
+                if tu < 0.0 || tv < 0.0 || tu >= tex_w - 1.0 || tv >= tex_h - 1.0 {
+                    continue;
+                }
+
+                let x0 = (tu.floor() as u32).min(tex_limit_x);
+                let y0 = (tv.floor() as u32).min(tex_limit_y);
+                let x1 = (x0 + 1).min(tex_limit_x);
+                let y1 = (y0 + 1).min(tex_limit_y);
+                let fx = tu - f64::from(x0);
+                let fy = tv - f64::from(y0);
+
+                let [r00, g00, b00] = target_rgb.get_pixel(x0, y0).0;
+                let [r10, g10, b10] = target_rgb.get_pixel(x1, y0).0;
+                let [r01, g01, b01] = target_rgb.get_pixel(x0, y1).0;
+                let [r11, g11, b11] = target_rgb.get_pixel(x1, y1).0;
+
+                let out = [
+                    bilerp_channel(r00, r10, r01, r11, fx, fy),
+                    bilerp_channel(g00, g10, g01, g11, fx, fy),
+                    bilerp_channel(b00, b10, b01, b11, fx, fy),
+                ];
+                canvas.put_pixel(px, py, Rgb(out));
+            }
+        }
+    }
+
+    let (proj_u, proj_v) = project(tex_point.0, tex_point.1);
+    (canvas, (proj_u as f32, proj_v as f32))
+}
+
+/// Spawns a simulated camera feed modeling the UKSEDS target mounted on a wall 2m away.
+///
+/// The target is positioned at a non-zero vertical offset (above/below the camera) and moves
+/// **horizontally only**, undergoing 3D planar foreshortening as viewing angle and tether sway vary.
+pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> JoinHandle<()> {
+    let target_rgb = match load_target_image(test_image_path) {
+        Ok(img) => img,
+        Err(e) => {
+            warn!("Failed to load target image ({test_image_path}): {e}");
+            return tokio::spawn(async {});
+        }
+    };
 
     let canvas_width: u32 = 1280;
     let canvas_height: u32 = 720;
+    let tex_center = (
+        f64::from(target_rgb.width()) * 0.5,
+        f64::from(target_rgb.height()) * 0.5,
+    );
 
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_millis(33));
-
-        let mut x: i32 = 0;
-        let mut y: i32 = 0;
-        let mut dx: i32 = 8;
-        let mut dy: i32 = 8;
         let mut tick_counter: f64 = 0.0;
         let mut frame_count: u64 = 0;
 
+        // Target sits above the camera centerline (-0.35m on the 2.0m wall) and slides horizontally only.
+        let vertical_offset_m: f64 = -0.35;
+
         loop {
             interval.tick().await;
-            tick_counter += 0.05;
+            tick_counter += 0.03;
             frame_count += 1;
 
-            let scale_x = 0.5f64.mul_add(tick_counter.sin().abs(), 0.5);
-            let scale_y = 0.5f64.mul_add(tick_counter.cos().abs(), 0.5);
+            let horizontal_pos_m = 0.95 * (tick_counter * 0.7).sin();
+            let pose = WallTargetPose {
+                x_m: horizontal_pos_m,
+                y_m: vertical_offset_m,
+                wall_distance_m: 2.0,
+                card_size_m: 0.95,
+                // Oblique viewing angles + gentle suspended-CubeSat sway induce realistic planar distortion
+                wall_yaw_rad: 0.32 * (tick_counter * 0.45).cos(),
+                wall_pitch_rad: 0.08_f64.mul_add((tick_counter * 0.3).sin(), 0.22),
+                camera_roll_rad: 0.06 * (tick_counter * 0.25).sin(),
+            };
 
-            #[allow(clippy::cast_sign_loss)]
-            let current_w = ((base_width * scale_x).max(1.0) as u32).min(canvas_width);
-            #[allow(clippy::cast_sign_loss)]
-            let current_h = ((base_height * scale_y).max(1.0) as u32).min(canvas_height);
-
-            x += dx;
-            y += dy;
-
-            let max_x = (canvas_width as i32 - current_w as i32).max(0);
-            let max_y = (canvas_height as i32 - current_h as i32).max(0);
-
-            if x <= 0 || x >= max_x {
-                dx = -dx;
-                x = x.clamp(0, max_x);
-            }
-            if y <= 0 || y >= max_y {
-                dy = -dy;
-                y = y.clamp(0, max_y);
-            }
-
-            let mut canvas =
-                RgbImage::from_pixel(canvas_width, canvas_height, Rgb([255, 255, 255]));
-
-            let squashed = imageops::resize(
+            let (mut canvas, _) = render_planar_wall_frame(
                 &target_rgb,
-                current_w,
-                current_h,
-                imageops::FilterType::Triangle,
+                canvas_width,
+                canvas_height,
+                100.0,
+                &pose,
+                tex_center,
             );
-            imageops::overlay(&mut canvas, &squashed, i64::from(x), i64::from(y));
 
             let cycle = frame_count % 300;
             #[allow(clippy::match_same_arms)]
@@ -269,11 +602,11 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
             };
 
             if laser_visible {
-                let laser_x = 150.0f64
-                    .mul_add((tick_counter * 0.8).cos(), f64::from(canvas_width) / 2.0)
+                let laser_x = 180.0f64
+                    .mul_add((tick_counter * 0.9).cos(), f64::from(canvas_width) / 2.0)
                     as i32;
-                let laser_y = 150.0f64
-                    .mul_add((tick_counter * 0.8).sin(), f64::from(canvas_height) / 2.0)
+                let laser_y = 90.0f64
+                    .mul_add((tick_counter * 0.9).sin(), f64::from(canvas_height) * 0.42)
                     as i32;
 
                 draw_filled_circle_mut(&mut canvas, (laser_x, laser_y), 4, Rgb([255, 0, 0]));

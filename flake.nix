@@ -14,76 +14,7 @@
       then "aarch64-unknown-linux-musl"
       else throw "Unsupported musl host system: ${system}";
 
-    mkStaticRustBin = {
-      buildPkgs,
-      muslPkgs,
-      rustToolchain,
-      rustTarget,
-      pkgName,
-      binName ? pkgName,
-    }: let
-      targetUnderscore = builtins.replaceStrings ["-"] ["_"] rustTarget;
-      targetUpper = buildPkgs.lib.toUpper targetUnderscore;
-      linkerEnvName = "CARGO_TARGET_${targetUpper}_LINKER";
-      rustflagsEnvName = "CARGO_TARGET_${targetUpper}_RUSTFLAGS";
-      ccEnvName = "CC_${targetUnderscore}";
-      ccBin = "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}cc";
-      stripBin =
-        if rustTarget != buildPkgs.stdenv.hostPlatform.rust.rustcTarget
-        then "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}strip"
-        else "strip";
-    in
-      buildPkgs.rustPlatform.buildRustPackage {
-        pname = pkgName;
-        version = "0.1.0";
-        src = ./.;
-        cargoLock.lockFile = ./Cargo.lock;
-
-        cargoBuildFlags = ["--package" pkgName "--target" rustTarget];
-        cargoTestFlags = ["--package" pkgName "--target" rustTarget];
-
-        nativeBuildInputs = [
-          buildPkgs.pkg-config
-          buildPkgs.cmake
-          rustToolchain
-        ];
-
-        buildInputs = [
-          muslPkgs.openssl
-        ];
-
-        CARGO_BUILD_TARGET = rustTarget;
-        RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-
-        ${linkerEnvName} = ccBin;
-        ${ccEnvName} = ccBin;
-        ${rustflagsEnvName} = "-C target-feature=+crt-static";
-
-        preBuild = ''
-          unset AWS_LC_SYS_USE_SYSTEM
-        '';
-
-        buildPhase = ''
-          runHook preBuild
-          cargo build \
-            -j $NIX_BUILD_CORES \
-            --offline \
-            --release \
-            --package ${pkgName} \
-            --target ${rustTarget}
-          runHook postBuild
-        '';
-
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/bin
-          cp target/${rustTarget}/release/${binName} $out/bin/
-          ${stripBin} --strip-unneeded $out/bin/${binName}
-          runHook postInstall
-        '';
-      };
-  in {
-    packages = forAllSystems (system: let
+    mkEnvForSystem = system: let
       overlays = [(import inputs.rust-overlay)];
       pkgs = import inputs.nixpkgs {inherit system overlays;};
 
@@ -111,83 +42,155 @@
         targets = pkgs.lib.unique [nativeMuslTarget crossMuslTarget];
       };
     in {
+      inherit
+        pkgs
+        nativeMuslTarget
+        crossMuslTarget
+        nativeMuslPkgs
+        crossMuslPkgs
+        rustToolchain
+        ;
+    };
+
+    mkTargetEnvAttrs = lib: target: muslPkgs: let
+      targetUnderscore = builtins.replaceStrings ["-"] ["_"] target;
+      targetUpper = lib.toUpper targetUnderscore;
+      prefix = "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}";
+    in {
+      "CARGO_TARGET_${targetUpper}_LINKER" = "${prefix}cc";
+      "CARGO_TARGET_${targetUpper}_RUSTFLAGS" = "-C target-feature=+crt-static";
+      "CC_${targetUnderscore}" = "${prefix}cc";
+      "AR_${targetUnderscore}" = "${prefix}ar";
+    };
+
+    mkStaticRustBin = {
+      buildPkgs,
+      muslPkgs,
+      rustToolchain,
+      rustTarget,
+      nativeMuslTarget,
+      pkgName,
+      pname ? pkgName,
+      binName ? pkgName,
+      cargoFeatures ? [],
+    }: let
+      crateToml = builtins.fromTOML (builtins.readFile ./crates/${pkgName}/Cargo.toml);
+      featureArgs =
+        if cargoFeatures == []
+        then []
+        else ["--features" (builtins.concatStringsSep "," cargoFeatures)];
+      featureShellStr =
+        if cargoFeatures == []
+        then ""
+        else "--features ${builtins.concatStringsSep "," cargoFeatures}";
+      stripBin =
+        if rustTarget != nativeMuslTarget
+        then "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}strip"
+        else "strip";
+      targetEnv = mkTargetEnvAttrs buildPkgs.lib rustTarget muslPkgs;
+    in
+      buildPkgs.rustPlatform.buildRustPackage ({
+          inherit pname;
+          inherit (crateToml.package) version;
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+
+          cargoBuildFlags = ["--package" pkgName "--target" rustTarget] ++ featureArgs;
+          cargoTestFlags = ["--package" pkgName "--target" rustTarget] ++ featureArgs;
+
+          # Avoid executing foreign-architecture test binaries inside the native build sandbox
+          doCheck = rustTarget == nativeMuslTarget;
+
+          nativeBuildInputs = [
+            buildPkgs.pkg-config
+            rustToolchain
+          ];
+
+          CARGO_BUILD_TARGET = rustTarget;
+          RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+
+          buildPhase = ''
+            runHook preBuild
+            cargo build \
+              -j $NIX_BUILD_CORES \
+              --offline \
+              --release \
+              --package ${pkgName} \
+              --target ${rustTarget} \
+              ${featureShellStr}
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin
+            cp target/${rustTarget}/release/${binName} $out/bin/
+            ${stripBin} --strip-unneeded $out/bin/${binName}
+            runHook postInstall
+          '';
+        }
+        // targetEnv);
+  in {
+    packages = forAllSystems (system: let
+      env = mkEnvForSystem system;
+    in {
       default = self.packages.${system}.cubesat-sat-control;
 
       cubesat-sat-control = mkStaticRustBin {
-        buildPkgs = pkgs;
-        muslPkgs = nativeMuslPkgs;
-        inherit rustToolchain;
-        rustTarget = nativeMuslTarget;
+        buildPkgs = env.pkgs;
+        muslPkgs = env.nativeMuslPkgs;
+        inherit (env) rustToolchain nativeMuslTarget;
+        rustTarget = env.nativeMuslTarget;
         pkgName = "cubesat-sat-control";
       };
 
       cubesat-sat-control-aarch64 = mkStaticRustBin {
-        buildPkgs = pkgs;
-        muslPkgs = crossMuslPkgs;
-        inherit rustToolchain;
-        rustTarget = crossMuslTarget;
+        buildPkgs = env.pkgs;
+        muslPkgs = env.crossMuslPkgs;
+        inherit (env) rustToolchain nativeMuslTarget;
+        rustTarget = env.crossMuslTarget;
         pkgName = "cubesat-sat-control";
+        pname = "cubesat-sat-control-aarch64";
+      };
+
+      cubesat-sat-control-rpi = mkStaticRustBin {
+        buildPkgs = env.pkgs;
+        muslPkgs = env.crossMuslPkgs;
+        inherit (env) rustToolchain nativeMuslTarget;
+        rustTarget = env.crossMuslTarget;
+        pkgName = "cubesat-sat-control";
+        pname = "cubesat-sat-control-rpi";
+        cargoFeatures = ["enable_hardware"];
       };
 
       cubesat-ground-control = mkStaticRustBin {
-        buildPkgs = pkgs;
-        muslPkgs = nativeMuslPkgs;
-        inherit rustToolchain;
-        rustTarget = nativeMuslTarget;
+        buildPkgs = env.pkgs;
+        muslPkgs = env.nativeMuslPkgs;
+        inherit (env) rustToolchain nativeMuslTarget;
+        rustTarget = env.nativeMuslTarget;
         pkgName = "cubesat-ground-control";
       };
     });
 
     devShells = forAllSystems (system: let
-      overlays = [(import inputs.rust-overlay)];
-      pkgs = import inputs.nixpkgs {inherit system overlays;};
-
-      nativeMuslTarget = muslTargetForSystem system;
-      crossMuslTarget = "aarch64-unknown-linux-musl";
-
-      nativeMuslPkgs = import inputs.nixpkgs {
-        inherit system overlays;
-        crossSystem = {
-          config = nativeMuslTarget;
-          isStatic = true;
-        };
-      };
-
-      crossMuslPkgs = import inputs.nixpkgs {
-        inherit system overlays;
-        crossSystem = {
-          config = crossMuslTarget;
-          isStatic = true;
-        };
-      };
-
-      rustToolchain = pkgs.rust-bin.nightly.latest.default.override {
-        extensions = ["rust-src" "rust-analyzer" "clippy" "rustfmt"];
-        targets = pkgs.lib.unique [nativeMuslTarget crossMuslTarget];
-      };
-
-      mkLinkerEnv = target:
-        "CARGO_TARGET_"
-        + pkgs.lib.toUpper (builtins.replaceStrings ["-"] ["_"] target)
-        + "_LINKER";
+      env = mkEnvForSystem system;
+      nativeTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.nativeMuslTarget env.nativeMuslPkgs;
+      crossTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.crossMuslTarget env.crossMuslPkgs;
     in {
       default = self.devShells.${system}.cubesat-control;
 
-      cubesat-control = pkgs.mkShell {
-        inputsFrom = [self.packages.${system}.cubesat-sat-control];
-        packages = [
-          rustToolchain
-          pkgs.bacon
-          nativeMuslPkgs.stdenv.cc
-          crossMuslPkgs.stdenv.cc
-        ];
-        RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-        ${mkLinkerEnv nativeMuslTarget} = "${nativeMuslPkgs.stdenv.cc}/bin/${nativeMuslPkgs.stdenv.cc.targetPrefix}cc";
-        ${mkLinkerEnv crossMuslTarget} = "${crossMuslPkgs.stdenv.cc}/bin/${crossMuslPkgs.stdenv.cc.targetPrefix}cc";
-        shellHook = ''
-          unset AWS_LC_SYS_USE_SYSTEM
-        '';
-      };
+      cubesat-control = env.pkgs.mkShell ({
+          packages = [
+            env.pkgs.pkg-config
+            env.rustToolchain
+            env.pkgs.bacon
+            env.nativeMuslPkgs.stdenv.cc
+            env.crossMuslPkgs.stdenv.cc
+          ];
+          RUST_SRC_PATH = "${env.rustToolchain}/lib/rustlib/src/rust/library";
+        }
+        // nativeTargetEnv
+        // crossTargetEnv);
     });
   };
 }
