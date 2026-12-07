@@ -73,7 +73,17 @@ SAT__NETWORK__GROUND_STATION_IP="192.168.1.100" SAT__NETWORK__TELEMETRY_PORT="80
 
 ## Debugging CV & Recording Video
 
-To write annotated CV debug frames (green/amber bullseye marker, orange QR fiducial cross, cyan laser ring) to `./debug_frames/`:
+Both the live debug-frame dump and the single-image inspector render the input frame with an on-screen HUD legend and all five CV predictions overlaid:
+
+- **Target ellipses** — lime green rotated ellipse curves fitted to the concentric rings
+- **Target center** — bright green `+` crosshair
+- **Laser** — cyan hollow targeting reticle (preserving the red laser pixels inside)
+- **QR code** — orange 4-corner perspective polygon (`TL` corner marked) + center cross
+- **Target center from QR** — magenta `X` + ring + projection vector from the QR code's 2D planar homography
+
+### Live Annotated Frames (`save_debug_frames`)
+
+To dump every processed CV frame to `./debug_frames/frame_XXXXX.jpg`:
 
 ```bash
 cargo run -p cubesat-sat-control --release --features save_debug_frames
@@ -83,6 +93,14 @@ Render captured frames into an MP4 video with `ffmpeg`:
 
 ```bash
 ffmpeg -framerate 30 -i debug_frames/frame_%05d.jpg -c:v libx264 -pix_fmt yuv420p cv_tracking_output.mp4
+```
+
+### Single-Image CV Inspection (`--inspect-image`)
+
+To run the CV step on a single image file and write the annotated output image without starting the control/QUIC runtime:
+
+```bash
+cargo run -p cubesat-sat-control --release -- --inspect-image path/to/input.png cv_debug_output.png
 ```
 
 ## Static `musl` Builds & Raspberry Pi CM4 Deployment

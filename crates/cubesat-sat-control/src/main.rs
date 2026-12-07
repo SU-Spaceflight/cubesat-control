@@ -23,16 +23,19 @@ use crate::config::{DEFAULT_CONFIG_TOML, SatelliteConfig};
 use crate::control::spawn_targeting_computer;
 #[cfg(not(feature = "enable_hardware"))]
 use crate::hardware::{
-    FlightComputer, Laser, MockFlightComputer, MockLaser, MockServo, Servo, spawn_camera_feed,
-    spawn_temperature_monitor,
+    FlightComputer, Laser, MockFlightComputer, MockLaser, MockServo, Servo, decode_rgba_over_white,
+    spawn_camera_feed, spawn_temperature_monitor,
 };
 #[cfg(feature = "enable_hardware")]
 use crate::hardware::{
-    FlightComputer, Laser, MockFlightComputer, PiLaser, PiServo, Servo, spawn_camera_feed,
-    spawn_temperature_monitor,
+    FlightComputer, Laser, MockFlightComputer, PiLaser, PiServo, Servo, decode_rgba_over_white,
+    spawn_camera_feed, spawn_temperature_monitor,
 };
 use crate::protocol::run_quic_client;
-use crate::vision::{CvOutput, RawFrame, spawn_cv_pipeline, spawn_targeting_telemetry_watcher};
+use crate::vision::{
+    CvOutput, RawFrame, TargetDetector, detect_laser_spot, render_cv_debug_overlay,
+    spawn_cv_pipeline, spawn_targeting_telemetry_watcher, to_protocol_point,
+};
 
 mod arbiter;
 mod config;
@@ -59,6 +62,43 @@ fn load_app_config() -> Result<SatelliteConfig, ::config::ConfigError> {
         .add_source(Environment::with_prefix("SAT").separator("__"))
         .build()?;
     settings.try_deserialize()
+}
+
+fn maybe_run_cli_inspect() -> anyhow::Result<bool> {
+    let mut args = std::env::args().skip(1);
+    let Some(first) = args.next() else {
+        return Ok(false);
+    };
+
+    if first != "--inspect-image" {
+        return Ok(false);
+    }
+
+    let input_path = args.next().ok_or_else(|| {
+        anyhow::anyhow!("Usage: cubesat-sat-control --inspect-image <INPUT_IMAGE> [OUTPUT_IMAGE]")
+    })?;
+    let output_path = args
+        .next()
+        .unwrap_or_else(|| "cv_debug_output.png".to_string());
+
+    let loaded = image::open(&input_path)?;
+    let rgb = decode_rgba_over_white(&loaded);
+
+    let mut detector = TargetDetector::new();
+    let det = detector.detect(&rgb);
+    let target_pt = det.target.map(to_protocol_point);
+    let laser_pt = detect_laser_spot(&rgb).map(to_protocol_point);
+
+    let annotated = render_cv_debug_overlay(&rgb, &det, target_pt, laser_pt);
+    annotated.save(&output_path)?;
+
+    info!(
+        "Saved annotated CV output to {output_path}: ellipses={}, target={target_pt:?}, laser={laser_pt:?}, qr_center={:?}, qr_target_est={:?}",
+        det.target_ellipses.len(),
+        det.qr_center,
+        det.qr_projected_target
+    );
+    Ok(true)
 }
 
 #[tokio::main]
@@ -93,6 +133,11 @@ async fn main() {
     #[allow(clippy::expect_used)]
     tracing::subscriber::set_global_default(subscriber)
         .expect("Unable to create tracing subscriber");
+
+    #[allow(clippy::expect_used)]
+    if maybe_run_cli_inspect().expect("Failed to inspect input image") {
+        return;
+    }
 
     // Config setup
     // Override config values at runtime via environment variables with `SAT__` prefix,

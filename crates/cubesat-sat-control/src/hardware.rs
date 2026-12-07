@@ -20,7 +20,8 @@ use std::{
 
 use cubesat_protocol::{CpuTempData, FlightComputerCommands, TelemetryData, TelemetryEnvelope};
 use image::{DynamicImage, Rgb, RgbImage};
-use imageproc::drawing::draw_filled_circle_mut;
+use imageproc::drawing::{draw_filled_circle_mut, draw_filled_rect_mut};
+use imageproc::rect::Rect;
 use nalgebra::{Matrix3, Rotation3, Vector3};
 use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
 #[cfg(feature = "enable_hardware")]
@@ -537,18 +538,89 @@ pub fn render_planar_wall_frame(
     (canvas, (proj_u as f32, proj_v as f32))
 }
 
+/// Stamps a crisp Version-1 (21x21) QR fiducial marker into the top-right fiducial box of the
+/// simulated target card if the loaded image's placeholder QR sketch is not decodable by `rqrr`.
+pub fn ensure_decodable_mock_fiducial_qr(card: &mut RgbImage) {
+    let gray = image::imageops::grayscale(card);
+    let mut prep = rqrr::PreparedImage::prepare(gray);
+    if !prep.detect_grids().is_empty() {
+        return;
+    }
+
+    if card.width() < 500 || card.height() < 500 {
+        return;
+    }
+
+    let mut grid = [[false; 21]; 21];
+    let mut place_finder = |ox: usize, oy: usize| {
+        for (dy, row) in grid.iter_mut().skip(oy).take(7).enumerate() {
+            for (dx, cell) in row.iter_mut().skip(ox).take(7).enumerate() {
+                let outer = dx == 0 || dx == 6 || dy == 0 || dy == 6;
+                let inner = (2..=4).contains(&dx) && (2..=4).contains(&dy);
+                *cell = outer || inner;
+            }
+        }
+    };
+    place_finder(0, 0);
+    place_finder(14, 0);
+    place_finder(0, 14);
+
+    for idx in 8..=12 {
+        let bit = idx % 2 == 0;
+        if let Some(cell) = grid.get_mut(6).and_then(|r| r.get_mut(idx)) {
+            *cell = bit;
+        }
+        if let Some(cell) = grid.get_mut(idx).and_then(|r| r.get_mut(6)) {
+            *cell = bit;
+        }
+    }
+    if let Some(cell) = grid.get_mut(13).and_then(|r| r.get_mut(8)) {
+        *cell = true;
+    }
+    for (row_idx, grid_row) in grid.iter_mut().enumerate().take(20).skip(9) {
+        for (col_idx, cell) in grid_row.iter_mut().enumerate().take(20).skip(9) {
+            *cell = ((row_idx * 5 + col_idx * 3) % 4) == 0;
+        }
+    }
+
+    draw_filled_rect_mut(
+        card,
+        Rect::at(376, 8).of_size(122, 122),
+        Rgb([255, 255, 255]),
+    );
+    let scale: i32 = 4;
+    let origin_x: i32 = 395;
+    let origin_y: i32 = 27;
+    for (ry, row) in grid.iter().enumerate() {
+        for (cx, &is_black) in row.iter().enumerate() {
+            if is_black {
+                draw_filled_rect_mut(
+                    card,
+                    Rect::at(
+                        origin_x + (cx as i32) * scale,
+                        origin_y + (ry as i32) * scale,
+                    )
+                    .of_size(scale as u32, scale as u32),
+                    Rgb([0, 0, 0]),
+                );
+            }
+        }
+    }
+}
+
 /// Spawns a simulated camera feed modeling the UKSEDS target mounted on a wall 2m away.
 ///
 /// The target is positioned at a non-zero vertical offset (above/below the camera) and moves
 /// **horizontally only**, undergoing 3D planar foreshortening as viewing angle and tether sway vary.
 pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> JoinHandle<()> {
-    let target_rgb = match load_target_image(test_image_path) {
+    let mut target_rgb = match load_target_image(test_image_path) {
         Ok(img) => img,
         Err(e) => {
             warn!("Failed to load target image ({test_image_path}): {e}");
             return tokio::spawn(async {});
         }
     };
+    ensure_decodable_mock_fiducial_qr(&mut target_rgb);
 
     let canvas_width: u32 = 1280;
     let canvas_height: u32 = 720;
@@ -562,15 +634,15 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
         let mut tick_counter: f64 = 0.0;
         let mut frame_count: u64 = 0;
 
-        // Target sits above the camera centerline (-0.35m on the 2.0m wall) and slides horizontally only.
-        let vertical_offset_m: f64 = -0.35;
+        // Target sits above the camera centerline (-0.22m on the 2.0m wall) and slides horizontally only.
+        let vertical_offset_m: f64 = -0.22;
 
         loop {
             interval.tick().await;
             tick_counter += 0.03;
             frame_count += 1;
 
-            let horizontal_pos_m = 0.95 * (tick_counter * 0.7).sin();
+            let horizontal_pos_m = 0.72 * (tick_counter * 0.7).sin();
             let pose = WallTargetPose {
                 x_m: horizontal_pos_m,
                 y_m: vertical_offset_m,

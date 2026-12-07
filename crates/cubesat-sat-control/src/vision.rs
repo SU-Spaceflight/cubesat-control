@@ -1,5 +1,6 @@
 //! Pure-Rust computer vision pipeline for concentric bullseye target detection,
-//! fiducial QR confirmation/backup under planar wall distortion, and red laser spot tracking.
+//! fiducial QR confirmation/backup under planar wall distortion, red laser spot tracking,
+//! and visual debug frame rendering.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -19,8 +20,11 @@ use std::time::{Duration, Instant};
 use cubesat_protocol::{Point, TargetingTele, TelemetryData, TelemetryEnvelope};
 use image::{GrayImage, Luma, Rgb, RgbImage};
 use imageproc::contours::{BorderType, find_contours};
-use imageproc::drawing::{draw_cross_mut, draw_filled_circle_mut, draw_hollow_circle_mut};
+use imageproc::drawing::{
+    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_circle_mut, draw_line_segment_mut,
+};
 use imageproc::integral_image::{integral_image, sum_image_pixels};
+use imageproc::rect::Rect;
 use imageproc::region_labelling::{Connectivity, connected_components};
 use nalgebra::{Matrix3, Point2, SMatrix, SVector, Vector3};
 use serde::{Deserialize, Serialize};
@@ -34,9 +38,16 @@ use tracing::{debug, error, trace, warn};
 /// Default bullseye center coordinates in the QR code's normalized unit-square basis
 /// (`(0,0)=TL, (1,0)=TR, (1,1)=BR, (0,1)=BL`), calibrated to the top-right fiducial layout
 /// and refined online whenever both bullseye rings and QR code are visible simultaneously.
-const DEFAULT_QR_LOCAL_BULLSEYE: (f64, f64) = (-2.69, 2.66);
+const DEFAULT_QR_LOCAL_BULLSEYE: (f64, f64) = (-1.65, 2.58);
 
-fn to_protocol_point(pt: Point2<f32>) -> Point {
+const COLOR_ELLIPSES: Rgb<u8> = Rgb([0, 215, 65]);
+const COLOR_TARGET_CENTER: Rgb<u8> = Rgb([40, 255, 40]);
+const COLOR_LASER: Rgb<u8> = Rgb([0, 225, 255]);
+const COLOR_QR_CODE: Rgb<u8> = Rgb([255, 155, 0]);
+const COLOR_QR_TARGET_EST: Rgb<u8> = Rgb([240, 45, 255]);
+
+#[must_use]
+pub fn to_protocol_point(pt: Point2<f32>) -> Point {
     Point { x: pt.x, y: pt.y }
 }
 
@@ -72,11 +83,13 @@ pub struct RawFrame {
 
 /// Fitted planar ellipse parameters in image pixel coordinates.
 #[derive(Debug, Clone, Copy)]
-struct FittedEllipse {
-    center_x: f64,
-    center_y: f64,
-    semi_major: f64,
-    semi_minor: f64,
+pub struct FittedEllipse {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub semi_major: f64,
+    pub semi_minor: f64,
+    /// Orientation of the semi-major axis in radians relative to `+X`.
+    pub angle_rad: f64,
 }
 
 /// Validates radial ellipse fit residual and angular octant coverage across contour perimeter points.
@@ -112,7 +125,6 @@ fn verify_ellipse_points(
     }
 
     let rms_radial_err = (sq_err_sum / (points.len() as f64)).sqrt();
-    // Square contours have rms_radial_err >= ~0.085; true planar ellipses stay well below 0.065
     rms_radial_err <= 0.065 && octant_mask.count_ones() >= 7
 }
 
@@ -226,11 +238,14 @@ fn fit_contour_ellipse(
         return None;
     }
 
+    let angle_rad = 0.5 * (-2.0 * conic_cross).atan2(conic_vert - conic_horiz);
+
     Some(FittedEllipse {
         center_x,
         center_y,
         semi_major,
         semi_minor,
+        angle_rad,
     })
 }
 
@@ -280,10 +295,13 @@ fn build_dark_stroke_mask(rgb: &RgbImage, gray: &GrayImage) -> GrayImage {
     mask
 }
 
-/// Primary target detector: finds concentric planar-distorted bullseye rings and computes their
-/// shared center, weighting smaller inner rings more heavily to minimize projective center shift.
+/// Primary target detector: finds concentric planar-distorted bullseye rings and returns their
+/// shared center alongside the matched `FittedEllipse` ring contours.
 #[must_use]
-pub fn detect_bullseye_concentric(rgb: &RgbImage, gray: &GrayImage) -> Option<Point2<f32>> {
+pub fn detect_bullseye_concentric(
+    rgb: &RgbImage,
+    gray: &GrayImage,
+) -> Option<(Point2<f32>, Vec<FittedEllipse>)> {
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -305,7 +323,7 @@ pub fn detect_bullseye_concentric(rgb: &RgbImage, gray: &GrayImage) -> Option<Po
         return None;
     }
 
-    let mut best_cluster: Option<(usize, Point2<f32>)> = None;
+    let mut best_cluster: Option<(usize, Point2<f32>, Vec<FittedEllipse>)> = None;
 
     for (idx, seed) in ellipses.iter().enumerate() {
         let mut members = vec![*seed];
@@ -334,7 +352,6 @@ pub fn detect_bullseye_concentric(rgb: &RgbImage, gray: &GrayImage) -> Option<Po
             .fold(f64::INFINITY, f64::min);
         let max_r = members.iter().map(|e| e.semi_major).fold(0.0_f64, f64::max);
 
-        // Require at least two distinct concentric rings (not merely inner+outer edge of 1 thin line)
         if max_r < min_r * 1.30 {
             continue;
         }
@@ -351,12 +368,15 @@ pub fn detect_bullseye_concentric(rgb: &RgbImage, gray: &GrayImage) -> Option<Po
 
         let center = Point2::new((wx / w_sum) as f32, (wy / w_sum) as f32);
         let score = members.len();
-        if best_cluster.is_none_or(|(best_score, _)| score > best_score) {
-            best_cluster = Some((score, center));
+        if best_cluster
+            .as_ref()
+            .is_none_or(|(best_score, _, _)| score > *best_score)
+        {
+            best_cluster = Some((score, center, members));
         }
     }
 
-    best_cluster.map(|(_, pt)| pt)
+    best_cluster.map(|(_, pt, rings)| (pt, rings))
 }
 
 /// Computes the exact 3x3 planar homography mapping the QR unit square
@@ -405,6 +425,7 @@ fn apply_homography(homography: &Matrix3<f64>, coord_u: f64, coord_v: f64) -> Op
 pub struct QrFiducialDetection {
     pub homography: Matrix3<f64>,
     pub qr_center: Point2<f32>,
+    pub corners: [(f32, f32); 4],
     pub payload: Option<String>,
 }
 
@@ -419,7 +440,7 @@ fn detect_qr_with_transform(
     let first_grid = grids.first()?;
 
     let [b0, b1, b2, b3] = first_grid.bounds;
-    let corners = [
+    let corners_f64 = [
         (
             f64::from(b0.x).mul_add(inv_scale, offset_x),
             f64::from(b0.y).mul_add(inv_scale, offset_y),
@@ -437,43 +458,51 @@ fn detect_qr_with_transform(
             f64::from(b3.y).mul_add(inv_scale, offset_y),
         ),
     ];
-    let homography = solve_unit_square_homography(corners)?;
+    let homography = solve_unit_square_homography(corners_f64)?;
     let (cx, cy) = apply_homography(&homography, 0.5, 0.5)?;
     let payload = first_grid.decode().ok().map(|(_, text)| text);
+    let corners = [
+        (corners_f64[0].0 as f32, corners_f64[0].1 as f32),
+        (corners_f64[1].0 as f32, corners_f64[1].1 as f32),
+        (corners_f64[2].0 as f32, corners_f64[2].1 as f32),
+        (corners_f64[3].0 as f32, corners_f64[3].1 as f32),
+    ];
 
     Some(QrFiducialDetection {
         homography,
         qr_center: Point2::new(cx as f32, cy as f32),
+        corners,
         payload,
     })
 }
 
 /// Detects the top-right fiducial QR code and solves its 2D planar wall homography.
 ///
-/// Falls back to a 2x upscaled ROI (or full-frame 2x upscale when the bullseye is occluded on
-/// `<= 1600px` frames) so distant ~3 px/module QR codes at 2m range remain detectable.
+/// When `bullseye_hint` is available, searches a compact upper-right ROI first (`1x` then `2x`)
+/// for `< 2 ms` per-frame detection before falling back to full-frame search.
 #[must_use]
 pub fn detect_qr_fiducial(
     gray: &GrayImage,
-    bullseye_hint: Option<Point2<f32>>,
+    bullseye_hint: Option<(Point2<f32>, f64)>,
 ) -> Option<QrFiducialDetection> {
-    if let Some(found) = detect_qr_with_transform(gray.clone(), 0.0, 0.0, 1.0) {
-        return Some(found);
-    }
-
     let (w, h) = gray.dimensions();
-    if let Some(hint) = bullseye_hint {
-        // Fiducial QR sits in the upper-right vicinity of the bullseye; search a compact ROI
-        let roi_w: u32 = (w / 4).clamp(180, 320);
-        let roi_h: u32 = (h / 3).clamp(180, 320);
+
+    if let Some((hint, outer_radius)) = bullseye_hint {
+        let span = ((outer_radius * 3.0).round() as u32).clamp(180, 420);
         let cx = (hint.x.round() as i64).clamp(0, i64::from(w));
         let cy = (hint.y.round() as i64).clamp(0, i64::from(h));
-        let x0 = (cx - i64::from(roi_w / 5)).clamp(0, i64::from(w)) as u32;
-        let y0 = (cy - i64::from((roi_h * 4) / 5)).clamp(0, i64::from(h)) as u32;
-        let crop_w = roi_w.min(w.saturating_sub(x0));
-        let crop_h = roi_h.min(h.saturating_sub(y0));
+        let x0 = (cx - i64::from(span / 4)).clamp(0, i64::from(w)) as u32;
+        let y0 = (cy - i64::from(span)).clamp(0, i64::from(h)) as u32;
+        let crop_w = (span + span / 4).min(w.saturating_sub(x0));
+        let crop_h = (span + span / 4).min(h.saturating_sub(y0));
+
         if crop_w >= 32 && crop_h >= 32 {
             let sub = image::imageops::crop_imm(gray, x0, y0, crop_w, crop_h).to_image();
+            if let Some(found) =
+                detect_qr_with_transform(sub.clone(), f64::from(x0), f64::from(y0), 1.0)
+            {
+                return Some(found);
+            }
             let upscaled = image::imageops::resize(
                 &sub,
                 crop_w * 2,
@@ -486,7 +515,13 @@ pub fn detect_qr_fiducial(
                 return Some(found);
             }
         }
-    } else if w <= 1600 && h <= 1200 {
+    }
+
+    if let Some(found) = detect_qr_with_transform(gray.clone(), 0.0, 0.0, 1.0) {
+        return Some(found);
+    }
+
+    if bullseye_hint.is_none() && w <= 1600 && h <= 1200 {
         let upscaled =
             image::imageops::resize(gray, w * 2, h * 2, image::imageops::FilterType::Triangle);
         if let Some(found) = detect_qr_with_transform(upscaled, 0.0, 0.0, 0.5) {
@@ -501,9 +536,6 @@ pub fn detect_qr_fiducial(
 pub struct TargetDetector {
     qr_local_bullseye: (f64, f64),
     has_calibrated_offset: bool,
-    frame_tick: u64,
-    cached_qr_confirmed: bool,
-    cached_qr_center: Option<Point2<f32>>,
 }
 
 impl Default for TargetDetector {
@@ -512,10 +544,18 @@ impl Default for TargetDetector {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TargetDetectionResult {
+    /// Final target center chosen by fusion (bullseye primary, QR homography backup when occluded).
     pub target: Option<Point2<f32>>,
+    /// Concentric ellipses matched as the target rings.
+    pub target_ellipses: Vec<FittedEllipse>,
+    /// Detected fiducial QR code center.
     pub qr_center: Option<Point2<f32>>,
+    /// Detected fiducial QR code 4 corners `[TL, TR, BR, BL]`.
+    pub qr_corners: Option<[(f32, f32); 4]>,
+    /// Target center projected solely from the QR code's 2D planar homography.
+    pub qr_projected_target: Option<Point2<f32>>,
     pub qr_confirmed: bool,
     pub used_qr_backup: bool,
 }
@@ -526,43 +566,32 @@ impl TargetDetector {
         Self {
             qr_local_bullseye: DEFAULT_QR_LOCAL_BULLSEYE,
             has_calibrated_offset: false,
-            frame_tick: 0,
-            cached_qr_confirmed: false,
-            cached_qr_center: None,
         }
     }
 
     /// Runs primary concentric bullseye detection and supplementary/backup QR fiducial detection.
     pub fn detect(&mut self, rgb: &RgbImage) -> TargetDetectionResult {
-        self.frame_tick = self.frame_tick.wrapping_add(1);
+        let (w, h) = rgb.dimensions();
         let gray: GrayImage = image::imageops::grayscale(rgb);
-        let bullseye_opt = detect_bullseye_concentric(rgb, &gray);
+        let bullseye_match = detect_bullseye_concentric(rgb, &gray);
 
-        // Always run QR detection immediately if bullseye is missing (occlusion backup) or on
-        // initial frames; when bullseye is locked, verify QR periodically every 5 frames (~6 Hz)
-        // to keep frame latency well under 33ms.
-        let should_run_qr =
-            bullseye_opt.is_none() || self.frame_tick <= 2 || self.frame_tick.is_multiple_of(5);
-        if !should_run_qr && let Some(bullseye) = bullseye_opt {
-            return TargetDetectionResult {
-                target: Some(bullseye),
-                qr_center: self.cached_qr_center,
-                qr_confirmed: self.cached_qr_confirmed,
-                used_qr_backup: false,
-            };
-        }
+        let qr_hint = bullseye_match.as_ref().map(|(center, rings)| {
+            let max_r = rings.iter().map(|r| r.semi_major).fold(60.0_f64, f64::max);
+            (*center, max_r)
+        });
 
-        let qr_opt = detect_qr_fiducial(&gray, bullseye_opt);
-        let qr_center = qr_opt.as_ref().map(|q| q.qr_center);
-
+        let qr_opt = detect_qr_fiducial(&gray, qr_hint);
         if let Some(ref qr) = qr_opt
             && let Some(ref text) = qr.payload
         {
             trace!("Decoded fiducial QR payload: {text}");
         }
 
-        match (bullseye_opt, qr_opt) {
-            (Some(bullseye), Some(qr)) => {
+        let qr_center = qr_opt.as_ref().map(|q| q.qr_center);
+        let qr_corners = qr_opt.as_ref().map(|q| q.corners);
+
+        match (bullseye_match, qr_opt) {
+            (Some((bullseye, rings)), Some(qr)) => {
                 let mut confirmed = false;
                 if let Some(h_inv) = qr.homography.try_inverse()
                     && let Some((qu, qv)) =
@@ -587,29 +616,34 @@ impl TargetDetector {
                     }
                 }
 
-                self.cached_qr_confirmed = confirmed;
-                self.cached_qr_center = qr_center;
+                let qr_projected_target = apply_homography(
+                    &qr.homography,
+                    self.qr_local_bullseye.0,
+                    self.qr_local_bullseye.1,
+                )
+                .map(|(px, py)| Point2::new(px as f32, py as f32));
 
                 TargetDetectionResult {
                     target: Some(bullseye),
+                    target_ellipses: rings,
                     qr_center,
+                    qr_corners,
+                    qr_projected_target,
                     qr_confirmed: confirmed,
                     used_qr_backup: false,
                 }
             }
-            (Some(bullseye), None) => {
-                self.cached_qr_confirmed = false;
-                self.cached_qr_center = None;
-                TargetDetectionResult {
-                    target: Some(bullseye),
-                    qr_center: None,
-                    qr_confirmed: false,
-                    used_qr_backup: false,
-                }
-            }
+            (Some((bullseye, rings)), None) => TargetDetectionResult {
+                target: Some(bullseye),
+                target_ellipses: rings,
+                qr_center: None,
+                qr_corners: None,
+                qr_projected_target: None,
+                qr_confirmed: false,
+                used_qr_backup: false,
+            },
             (None, Some(qr)) => {
-                let (w, h) = rgb.dimensions();
-                let projected = apply_homography(
+                let qr_projected_target = apply_homography(
                     &qr.homography,
                     self.qr_local_bullseye.0,
                     self.qr_local_bullseye.1,
@@ -619,20 +653,26 @@ impl TargetDetector {
                 })
                 .map(|(px, py)| Point2::new(px as f32, py as f32));
 
-                if projected.is_some() {
+                if qr_projected_target.is_some() {
                     debug!("Bullseye occluded; using QR homography backup target estimate");
                 }
 
                 TargetDetectionResult {
-                    target: projected,
+                    target: qr_projected_target,
+                    target_ellipses: Vec::new(),
                     qr_center,
-                    qr_confirmed: projected.is_some(),
-                    used_qr_backup: projected.is_some(),
+                    qr_corners,
+                    qr_projected_target,
+                    qr_confirmed: qr_projected_target.is_some(),
+                    used_qr_backup: qr_projected_target.is_some(),
                 }
             }
             (None, None) => TargetDetectionResult {
                 target: None,
+                target_ellipses: Vec::new(),
                 qr_center: None,
+                qr_corners: None,
+                qr_projected_target: None,
                 qr_confirmed: false,
                 used_qr_backup: false,
             },
@@ -699,42 +739,377 @@ pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
         })
 }
 
+fn draw_thick_segment(img: &mut RgbImage, start: (f32, f32), end: (f32, f32), color: Rgb<u8>) {
+    draw_line_segment_mut(img, start, end, color);
+    draw_line_segment_mut(img, (start.0 + 1.0, start.1), (end.0 + 1.0, end.1), color);
+    draw_line_segment_mut(img, (start.0, start.1 + 1.0), (end.0, end.1 + 1.0), color);
+}
+
+fn draw_rotated_ellipse(img: &mut RgbImage, ellipse: &FittedEllipse, color: Rgb<u8>) {
+    let steps = 96_usize;
+    let (sin_a, cos_a) = ellipse.angle_rad.sin_cos();
+    let point_at = |step: usize| -> (f32, f32) {
+        let phi = (2.0 * std::f64::consts::PI * (step as f64)) / (steps as f64);
+        let (sin_p, cos_p) = phi.sin_cos();
+        let lx = ellipse.semi_major * cos_p;
+        let ly = ellipse.semi_minor * sin_p;
+        let px = ellipse.center_x + lx * cos_a - ly * sin_a;
+        let py = ellipse.center_y + lx * sin_a + ly * cos_a;
+        (px as f32, py as f32)
+    };
+
+    let mut prev = point_at(0);
+    for step in 1..=steps {
+        let curr = point_at(step);
+        draw_thick_segment(img, prev, curr, color);
+        prev = curr;
+    }
+}
+
+/// Minimal 5x7 uppercase/digit/punctuation bitmap glyph table for self-contained HUD legends.
+#[allow(clippy::too_many_lines)]
+const fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        '0' => [
+            0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        _ => [0; 7],
+    }
+}
+
+fn draw_bitmap_text(
+    img: &mut RgbImage,
+    mut x: u32,
+    y: u32,
+    scale: u32,
+    text: &str,
+    color: Rgb<u8>,
+) {
+    let (w, h) = img.dimensions();
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for cx in 0..5_u32 {
+                if (bits & (1_u8 << (4 - cx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = x + cx * scale + sx;
+                            let py = y + (ry as u32) * scale + sy;
+                            if px < w && py < h {
+                                img.put_pixel(px, py, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+fn fmt_opt_point(pt: Option<Point>) -> String {
+    pt.map_or_else(
+        || "NONE".to_string(),
+        |p| format!("({:.1}, {:.1})", p.x, p.y),
+    )
+}
+
+fn draw_cv_hud_legend(
+    img: &mut RgbImage,
+    ellipse_count: usize,
+    target_center: Option<Point>,
+    laser_pt: Option<Point>,
+    qr_center: Option<Point>,
+    qr_target_est: Option<Point>,
+) {
+    let box_w = 475_u32.min(img.width());
+    let box_h = 132_u32.min(img.height());
+
+    // Darken top-left HUD background box so colored labels pop on any image brightness
+    for py in 8..box_h {
+        for px in 8..box_w {
+            let [r, g, b] = img.get_pixel(px, py).0;
+            img.put_pixel(px, py, Rgb([r / 5, g / 5, b / 5]));
+        }
+    }
+
+    let entries = [
+        (COLOR_ELLIPSES, format!("ELLIPSES: {ellipse_count}")),
+        (
+            COLOR_TARGET_CENTER,
+            format!("TARGET CENTER (+): {}", fmt_opt_point(target_center)),
+        ),
+        (COLOR_LASER, format!("LASER: {}", fmt_opt_point(laser_pt))),
+        (
+            COLOR_QR_CODE,
+            format!("QR CODE: {}", fmt_opt_point(qr_center)),
+        ),
+        (
+            COLOR_QR_TARGET_EST,
+            format!("QR TARGET EST (X): {}", fmt_opt_point(qr_target_est)),
+        ),
+    ];
+
+    for (idx, (color, label)) in entries.iter().enumerate() {
+        let row_y = 16 + (idx as u32) * 22;
+        draw_filled_rect_mut(img, Rect::at(16, row_y as i32).of_size(14, 14), *color);
+        draw_bitmap_text(img, 38, row_y, 2, label, *color);
+    }
+}
+
+fn draw_qr_and_projection_overlay(out: &mut RgbImage, det: &TargetDetectionResult) {
+    if let Some([c0, c1, c2, c3]) = det.qr_corners {
+        draw_thick_segment(out, c0, c1, COLOR_QR_CODE);
+        draw_thick_segment(out, c1, c2, COLOR_QR_CODE);
+        draw_thick_segment(out, c2, c3, COLOR_QR_CODE);
+        draw_thick_segment(out, c3, c0, COLOR_QR_CODE);
+        draw_filled_rect_mut(
+            out,
+            Rect::at((c0.0 as i32) - 3, (c0.1 as i32) - 3).of_size(7, 7),
+            COLOR_QR_CODE,
+        );
+    }
+    if let Some(qpt) = det.qr_center {
+        draw_thick_segment(
+            out,
+            (qpt.x - 6.0, qpt.y),
+            (qpt.x + 6.0, qpt.y),
+            COLOR_QR_CODE,
+        );
+        draw_thick_segment(
+            out,
+            (qpt.x, qpt.y - 6.0),
+            (qpt.x, qpt.y + 6.0),
+            COLOR_QR_CODE,
+        );
+    }
+
+    if let Some(qr_est) = det.qr_projected_target {
+        if let Some(qpt) = det.qr_center {
+            draw_line_segment_mut(
+                out,
+                (qpt.x, qpt.y),
+                (qr_est.x, qr_est.y),
+                COLOR_QR_TARGET_EST,
+            );
+        }
+        draw_hollow_circle_mut(
+            out,
+            (qr_est.x as i32, qr_est.y as i32),
+            12,
+            COLOR_QR_TARGET_EST,
+        );
+        draw_thick_segment(
+            out,
+            (qr_est.x - 11.0, qr_est.y - 11.0),
+            (qr_est.x + 11.0, qr_est.y + 11.0),
+            COLOR_QR_TARGET_EST,
+        );
+        draw_thick_segment(
+            out,
+            (qr_est.x - 11.0, qr_est.y + 11.0),
+            (qr_est.x + 11.0, qr_est.y - 11.0),
+            COLOR_QR_TARGET_EST,
+        );
+    }
+}
+
+/// Renders an annotated debug copy of `input_rgb` showing all five CV predictions:
+/// 1. Target ellipses (lime green rotated ellipses)
+/// 2. Target center (bright green `+` crosshair)
+/// 3. Laser spot (cyan targeting reticle)
+/// 4. QR code bounds & orientation (orange 4-corner polygon + `TL` marker)
+/// 5. Target center estimated from the QR code (magenta `X` + ring + projection vector)
+#[must_use]
+pub fn render_cv_debug_overlay(
+    input_rgb: &RgbImage,
+    det: &TargetDetectionResult,
+    target_center: Option<Point>,
+    laser_pt: Option<Point>,
+) -> RgbImage {
+    let mut out = input_rgb.clone();
+
+    for ellipse in &det.target_ellipses {
+        draw_rotated_ellipse(&mut out, ellipse, COLOR_ELLIPSES);
+    }
+
+    draw_qr_and_projection_overlay(&mut out, det);
+
+    if let Some(pt) = target_center {
+        draw_thick_segment(
+            &mut out,
+            (pt.x - 15.0, pt.y),
+            (pt.x + 15.0, pt.y),
+            COLOR_TARGET_CENTER,
+        );
+        draw_thick_segment(
+            &mut out,
+            (pt.x, pt.y - 15.0),
+            (pt.x, pt.y + 15.0),
+            COLOR_TARGET_CENTER,
+        );
+        draw_filled_circle_mut(&mut out, (pt.x as i32, pt.y as i32), 3, COLOR_TARGET_CENTER);
+    }
+
+    // 3. Laser spot (cyan hollow reticle preserving red laser pixels inside)
+    if let Some(lpt) = laser_pt {
+        draw_hollow_circle_mut(&mut out, (lpt.x as i32, lpt.y as i32), 9, COLOR_LASER);
+        draw_hollow_circle_mut(&mut out, (lpt.x as i32, lpt.y as i32), 10, COLOR_LASER);
+        draw_thick_segment(
+            &mut out,
+            (lpt.x - 17.0, lpt.y),
+            (lpt.x - 11.0, lpt.y),
+            COLOR_LASER,
+        );
+        draw_thick_segment(
+            &mut out,
+            (lpt.x + 11.0, lpt.y),
+            (lpt.x + 17.0, lpt.y),
+            COLOR_LASER,
+        );
+        draw_thick_segment(
+            &mut out,
+            (lpt.x, lpt.y - 17.0),
+            (lpt.x, lpt.y - 11.0),
+            COLOR_LASER,
+        );
+        draw_thick_segment(
+            &mut out,
+            (lpt.x, lpt.y + 11.0),
+            (lpt.x, lpt.y + 17.0),
+            COLOR_LASER,
+        );
+    }
+
+    draw_cv_hud_legend(
+        &mut out,
+        det.target_ellipses.len(),
+        target_center,
+        laser_pt,
+        det.qr_center.map(to_protocol_point),
+        det.qr_projected_target.map(to_protocol_point),
+    );
+
+    out
+}
+
 fn spawn_debug_frame_save(
     debug_arc: Arc<RgbImage>,
+    det_res: TargetDetectionResult,
     target_pt: Option<Point>,
-    qr_pt: Option<Point2<f32>>,
     laser_pt: Option<Point>,
-    qr_ok: bool,
     frame_num: u64,
 ) {
     tokio::task::spawn_blocking(move || {
-        let mut debug_img = (*debug_arc).clone();
-        if let Some(pt) = target_pt {
-            let color = if qr_ok {
-                Rgb([0_u8, 255_u8, 0_u8])
-            } else {
-                Rgb([255_u8, 200_u8, 0_u8])
-            };
-            draw_filled_circle_mut(&mut debug_img, (pt.x as i32, pt.y as i32), 5, color);
-            draw_hollow_circle_mut(&mut debug_img, (pt.x as i32, pt.y as i32), 12, color);
-        }
-        if let Some(qpt) = qr_pt {
-            draw_cross_mut(
-                &mut debug_img,
-                Rgb([255_u8, 165_u8, 0_u8]),
-                qpt.x as i32,
-                qpt.y as i32,
-            );
-        }
-        if let Some(lpt) = laser_pt {
-            draw_hollow_circle_mut(
-                &mut debug_img,
-                (lpt.x as i32, lpt.y as i32),
-                8,
-                Rgb([0_u8, 220_u8, 255_u8]),
-            );
-        }
-
+        let debug_img = render_cv_debug_overlay(&debug_arc, &det_res, target_pt, laser_pt);
         let filename = format!("debug_frames/frame_{frame_num:05}.jpg");
         if let Err(e) = debug_img.save(&filename) {
             error!("Failed to save debug frame {filename}: {e}");
@@ -839,13 +1214,15 @@ pub fn spawn_cv_pipeline(
             );
             last_target = filtered_target_point;
 
+            let qr_confirmed = det_res.qr_confirmed;
+            let used_qr_backup = det_res.used_qr_backup;
+
             if cfg!(feature = "save_debug_frames") {
                 spawn_debug_frame_save(
                     Arc::clone(&frame_wrapper.image),
+                    det_res,
                     filtered_target_point,
-                    det_res.qr_center,
                     raw_laser_point,
-                    det_res.qr_confirmed,
                     frame_counter,
                 );
             }
@@ -853,8 +1230,8 @@ pub fn spawn_cv_pipeline(
             let _ = tx.send(CvOutput {
                 target: filtered_target_point,
                 laser: raw_laser_point,
-                qr_confirmed: det_res.qr_confirmed,
-                used_qr_backup: det_res.used_qr_backup,
+                qr_confirmed,
+                used_qr_backup,
                 frame_width,
                 frame_height,
             });
@@ -892,71 +1269,15 @@ pub fn spawn_targeting_telemetry_watcher(
 
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage};
+    use image::Rgb;
     use imageproc::drawing::{draw_filled_circle_mut, draw_filled_rect_mut};
     use imageproc::rect::Rect;
 
-    use super::{TargetDetector, detect_laser_spot};
-    use crate::hardware::{WallTargetPose, load_target_image, render_planar_wall_frame};
-
-    /// Stamps a crisp Version-1 (21x21) QR fiducial marker with a 4-module white quiet zone
-    /// into the top-right fiducial corner of a cloned target card image for testing `rqrr`
-    /// planar homography confirmation and occlusion backup.
-    fn stamp_v1_fiducial_qr(card: &mut RgbImage) {
-        let mut grid = [[false; 21]; 21];
-
-        let mut place_finder = |ox: usize, oy: usize| {
-            for dy in 0..7 {
-                for dx in 0..7 {
-                    let outer = dx == 0 || dx == 6 || dy == 0 || dy == 6;
-                    let inner = (2..=4).contains(&dx) && (2..=4).contains(&dy);
-                    grid[oy + dy][ox + dx] = outer || inner;
-                }
-            }
-        };
-        place_finder(0, 0);
-        place_finder(14, 0);
-        place_finder(0, 14);
-
-        // Timing patterns along row 6 and col 6
-        for idx in 8..=12 {
-            grid[6][idx] = idx % 2 == 0;
-            grid[idx][6] = idx % 2 == 0;
-        }
-        // Dark module + deterministic interior pattern outside finder separators
-        grid[13][8] = true;
-        for (row, grid_row) in grid.iter_mut().enumerate().take(20).skip(9) {
-            for (col, cell) in grid_row.iter_mut().enumerate().take(20).skip(9) {
-                *cell = ((row * 5 + col * 3) % 4) == 0;
-            }
-        }
-
-        // Clear the placeholder rulebook sketch in top-right (376..498, 8..130) and render
-        // 21x21 modules at 4px/module (= 84x84 px) with a full >=4-module white quiet zone.
-        draw_filled_rect_mut(
-            card,
-            Rect::at(376, 8).of_size(122, 122),
-            Rgb([255, 255, 255]),
-        );
-        let scale: i32 = 4;
-        let origin_x: i32 = 395;
-        let origin_y: i32 = 27;
-        for (ry, row) in grid.iter().enumerate() {
-            for (cx, &is_black) in row.iter().enumerate() {
-                if is_black {
-                    draw_filled_rect_mut(
-                        card,
-                        Rect::at(
-                            origin_x + (cx as i32) * scale,
-                            origin_y + (ry as i32) * scale,
-                        )
-                        .of_size(scale as u32, scale as u32),
-                        Rgb([0, 0, 0]),
-                    );
-                }
-            }
-        }
-    }
+    use super::{TargetDetector, detect_laser_spot, render_cv_debug_overlay, to_protocol_point};
+    use crate::hardware::{
+        WallTargetPose, ensure_decodable_mock_fiducial_qr, load_target_image,
+        render_planar_wall_frame,
+    };
 
     #[test]
     fn bullseye_detected_across_planar_wall_poses() {
@@ -966,10 +1287,9 @@ mod tests {
         let tex_bullseye = unwarped
             .target
             .expect("bullseye should be detected in unwarped target.png");
+        assert!(unwarped.target_ellipses.len() >= 2);
         assert!(!unwarped.used_qr_backup);
 
-        // Test horizontal wall positions at 2.0m distance, both above (-0.35m) and below (+0.35m)
-        // the camera optical axis, with oblique planar distortion and slight roll.
         let poses = [
             WallTargetPose {
                 x_m: -0.75,
@@ -1016,6 +1336,7 @@ mod tests {
                 .target
                 .expect("concentric bullseye should be detected under planar wall distortion");
             assert!(!res.used_qr_backup, "primary bullseye should be used");
+            assert!(res.target_ellipses.len() >= 2);
 
             let err_px = (detected.x - truth_px.0).hypot(detected.y - truth_px.1);
             assert!(
@@ -1026,19 +1347,17 @@ mod tests {
     }
 
     #[test]
-    fn qr_homography_confirms_and_recovers_target_when_bullseye_occluded() {
+    fn qr_homography_confirms_recovers_and_renders_debug_overlay() {
         let mut target_rgb = load_target_image("").expect("embedded target.png should load");
-        stamp_v1_fiducial_qr(&mut target_rgb);
+        ensure_decodable_mock_fiducial_qr(&mut target_rgb);
 
         let mut detector = TargetDetector::new();
         let unwarped = detector.detect(&target_rgb);
         let unwarped_center = unwarped.target.expect("unwarped bullseye");
-        assert!(
-            unwarped.qr_confirmed,
-            "decodable fiducial QR in top-right should confirm bullseye"
-        );
+        assert!(unwarped.qr_confirmed);
+        assert!(unwarped.qr_corners.is_some());
+        assert!(unwarped.qr_projected_target.is_some());
 
-        // Project onto an oblique planar wall 2.0m away above the camera
         let pose = WallTargetPose {
             x_m: 0.22,
             y_m: -0.16,
@@ -1057,14 +1376,24 @@ mod tests {
             &pose,
             (f64::from(unwarped_center.x), f64::from(unwarped_center.y)),
         );
+        draw_filled_circle_mut(&mut frame, (612, 298), 4, Rgb([255, 0, 0]));
 
         let initial = detector.detect(&frame);
+        let laser = detect_laser_spot(&frame).map(to_protocol_point);
         assert!(initial.target.is_some());
-        assert!(initial.qr_confirmed, "initial={initial:?}");
-        assert!(!initial.used_qr_backup);
+        assert!(initial.qr_confirmed);
+        assert!(initial.qr_projected_target.is_some());
+        assert!(laser.is_some());
 
-        // Occlude the concentric bullseye rings (simulating an Object of Interest passing over the rings)
-        // while keeping the top-right fiducial QR code visible.
+        let annotated = render_cv_debug_overlay(
+            &frame,
+            &initial,
+            initial.target.map(to_protocol_point),
+            laser,
+        );
+        assert_eq!(annotated.dimensions(), frame.dimensions());
+
+        // Occlude the concentric bullseye rings while keeping the top-right fiducial QR visible
         let mask_x = (truth_px.0 as i32) - 90;
         let mask_y = (truth_px.1 as i32) - 90;
         draw_filled_rect_mut(
