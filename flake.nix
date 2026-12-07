@@ -174,8 +174,19 @@
 
     devShells = forAllSystems (system: let
       env = mkEnvForSystem system;
+      hostRustTarget = env.pkgs.stdenv.hostPlatform.rust.rustcTarget;
+      hostTargetUnderscore = builtins.replaceStrings ["-"] ["_"] hostRustTarget;
+      hostCc = "${env.pkgs.stdenv.cc}/bin/cc";
+      hostAr = "${env.pkgs.stdenv.cc}/bin/ar";
       nativeTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.nativeMuslTarget env.nativeMuslPkgs;
       crossTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.crossMuslTarget env.crossMuslPkgs;
+      # Expose prefixed musl compiler binaries on PATH without nix-support/setup-hook
+      # (which would otherwise overwrite global CC/LD/NIX_CFLAGS_COMPILE in `nix develop`).
+      muslToolsPath = env.pkgs.runCommand "cubesat-musl-toolchains-bin" {} ''
+        mkdir -p $out/bin
+        ln -sf ${env.nativeMuslPkgs.stdenv.cc}/bin/${env.nativeMuslPkgs.stdenv.cc.targetPrefix}* $out/bin/
+        ln -sf ${env.crossMuslPkgs.stdenv.cc}/bin/${env.crossMuslPkgs.stdenv.cc.targetPrefix}* $out/bin/
+      '';
     in {
       default = self.devShells.${system}.cubesat-control;
 
@@ -184,10 +195,13 @@
             env.pkgs.pkg-config
             env.rustToolchain
             env.pkgs.bacon
-            env.nativeMuslPkgs.stdenv.cc
-            env.crossMuslPkgs.stdenv.cc
+            muslToolsPath
           ];
           RUST_SRC_PATH = "${env.rustToolchain}/lib/rustlib/src/rust/library";
+          HOST_CC = hostCc;
+          HOST_AR = hostAr;
+          "CC_${hostTargetUnderscore}" = hostCc;
+          "AR_${hostTargetUnderscore}" = hostAr;
         }
         // nativeTargetEnv
         // crossTargetEnv);
