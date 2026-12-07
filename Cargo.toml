@@ -12,6 +12,15 @@ edition = "2024"
 [workspace.dependencies]
 anyhow = "1.0.105"
 thiserror = "2.0.21"
+rand = { version = "0.10.4", features = ["chacha"] }
+rppal = "0.22.1"
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+config = "0.15.27"
+postcard = { version = "1.2", features = ["alloc"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

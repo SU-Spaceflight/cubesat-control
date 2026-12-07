@@ -10,20 +10,10 @@ use tracing::{debug, error, info};
 /// These commands are either sent from automated systems within the satellite, or are forwarded from ground control.
 #[derive(Debug, Clone, Copy)]
 pub enum LocalCommand {
-    /// Disables automated tracking and forces the servos to point at specific angles.
-    ///
-    /// # Fields
-    /// * `pan` - The desired pan angle in degrees.
-    /// * `tilt` - The desired tilt angle in degrees.
-    ManualOverride { pan: f32, tilt: f32 },
-
     /// Incrementally adjusts the gimbal position.
     ///
     /// This command is ignored if the system is not currently in tracking mode.
     AutoTrim { pan_delta: f32, tilt_delta: f32 },
-
-    /// If disabled, drops all `AutoTrim` commands, effectively removing the automatic targeting of the satellite.
-    SetTrackingMode(bool),
 }
 
 /// Spawns the command arbiter as a background task. The arbiter handles all internal commands sent to it via its `mpsc` channel.
@@ -45,40 +35,7 @@ pub fn spawn_command_arbiter(
 
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                LocalCommand::ManualOverride { pan, tilt } => {
-                    tracking_enabled = false;
-                    debug!("Manual override: Pan: {pan:.2}°, Tilt: {tilt:.2}°");
-
-                    if let Err(e) = pan_servo.set_absolute(pan) {
-                        error!("Pan servo hardware fault: {e}");
-                    }
-                    if let Err(e) = tilt_servo.set_absolute(tilt) {
-                        error!("Tilt servo hardware fault: {e}");
-                    }
-                }
-                LocalCommand::AutoTrim {
-                    pan_delta,
-                    tilt_delta,
-                } => {
-                    if tracking_enabled {
-                        let new_pan = pan_servo.current_angle() + pan_delta;
-                        let new_tilt = tilt_servo.current_angle() + tilt_delta;
-
-                        if let Err(e) = pan_servo.set_absolute(new_pan) {
-                            error!("Pan servo hardware fault: {e}");
-                        }
-                        if let Err(e) = tilt_servo.set_absolute(new_tilt) {
-                            error!("Tilt servo hardware fault: {e}");
-                        }
-                    }
-                }
-                LocalCommand::SetTrackingMode(enabled) => {
-                    tracking_enabled = enabled;
-                    info!(
-                        "Tracking mode: {}",
-                        if enabled { "ENGAGED" } else { "DISENGAGED" }
-                    );
-                }
+                _ => debug!("Command recieved:\n\t{cmd:#?}"),
             }
         }
     })

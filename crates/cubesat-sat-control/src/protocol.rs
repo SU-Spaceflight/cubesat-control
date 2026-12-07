@@ -1,238 +1,266 @@
-//! This module defines the telemetry and command protocols for the cubesat control system.
-//!
-//! The `protocol` module is responsible for handling communication with the Ground Control
-//! Station (GCS) via WebSocket. It defines the structures for telemetry data and commands,
-//! and implements the logic for sending and receiving messages.
+//! Telemetry and command transport over QUIC using `quinn` and `postcard`.
 
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use anyhow::{Context, Result, bail};
+use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    sync::mpsc,
-    time::{interval, sleep},
-};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Bytes, Message},
-};
+use tokio::sync::mpsc;
+use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
+use cubesat_protocol::{CommandEnvelope, GimbalCommands, TelemetryEnvelope};
 
-use crate::{
-    arbiter::LocalCommand,
-    commands::{CommandEnvelope, GimbalCommands},
-    config::NetworkConfig,
-    vision::Point,
-};
+use crate::arbiter::LocalCommand;
+use crate::config::NetworkConfig;
 
-#[derive(Serialize, Deserialize, Debug, Clone)] // Telemetry to send
-pub struct TelemetryEnvelope {
-    /// The uptime of the system in milliseconds.
-    pub uptime_ms: u128,
-    /// The telemetry data payload.
-    #[serde(flatten)]
-    pub data: TelemetryData,
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl SkipServerVerification {
+    fn new() -> Self {
+        Self(Arc::new(rustls::crypto::ring::default_provider()))
+    }
 }
 
-/// Telemetry data types that are sent to GC.
-/// TODO Update with decided spec and actual telemetry data needed.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum TelemetryData {
-    /// CPU temperature data
-    CpuTempSensor(CpuTempData),
-    /// Camera data
-    Camera(CameraData),
-    /// Targeting data
-    TargetingTelemetry(TargetingTele),
-    /// System data
-    System(SystemData),
+impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "snake_case")]
-pub struct CpuTempData {
-    pub cpu_temp_c: f64,
+fn build_client_config() -> Result<ClientConfig> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .context("Failed to configure TLS 1.3")?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
+    .with_no_client_auth();
+
+    crypto.alpn_protocols = vec![b"cubesat-gcs".to_vec()];
+
+    let mut transport = TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
+    transport.max_idle_timeout(Some(Duration::from_secs(12).try_into()?));
+
+    let mut client_cfg = ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
+    ));
+    client_cfg.transport_config(Arc::new(transport));
+    Ok(client_cfg)
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "snake_case")]
-pub struct SystemData {
-    pub status: String,
+async fn write_frame<T: Serialize + Sync>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
+    let payload = postcard::to_allocvec(msg).context("Failed to serialize postcard frame")?;
+    let len: u32 = payload
+        .len()
+        .try_into()
+        .context("Postcard frame exceeded u32 length")?;
+
+    send.write_all(&len.to_be_bytes()).await?;
+    send.write_all(&payload).await?;
+    Ok(())
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "snake_case")]
-pub struct TargetingTele {
-    pub target: Option<Point>,
-    pub laser: Option<Point>,
+async fn read_frame<T: for<'de> Deserialize<'de>>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        bail!("Incoming postcard frame too large: {len} bytes");
+    }
+
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    let decoded = postcard::from_bytes::<T>(&buf).context("Failed to deserialize postcard frame")?;
+    Ok(Some(decoded))
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "snake_case")]
-pub struct CameraData {
-    pub target: Option<Point>,
-    pub laser: Option<Point>,
+async fn listen_uni_commands(
+    conn: Connection,
+    command_tx: mpsc::Sender<LocalCommand>,
+) -> Result<()> {
+    loop {
+        let mut recv = conn.accept_uni().await?;
+        let tx = command_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match read_frame::<CommandEnvelope>(&mut recv).await {
+                    Ok(Some(cmd)) => handle_command(cmd, &tx).await,
+                    Ok(None) => break,
+                    Err(e) => {
+                        warn!("Command stream read error: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
-/// Maintains a persistent bidirectional WebSocket connection with Ground Control (GC).
-///
-/// This asynchronous task is responsible for multiplexing incoming network commands
-/// and outgoing system telemetry over a single WebSocket connection. It is designed
-/// to be highly resilient, featuring automatic connection retries and a ping/pong
-/// watchdog to detect and recover from silent network drops.
-///
-/// # Architecture
-/// Internally, it uses a `tokio::select!` loop to concurrently handle:
-/// - Forwarding internal telemetry from `telemetry_rx` to the GC.
-/// - Receiving JSON commands from the GC, deserializing them, and passing them to `handle_command`.
-/// - Sending periodic WebSocket `Ping` frames (every 3 seconds).
-/// - Monitoring a 10-second watchdog timer that resets upon receiving a `Pong` from the GC.
-///
-/// If the connection is lost or the connection attempt fails, the loop will automatically
-/// wait for a short duration and attempt to reconnect.
-///
-/// # Arguments
-/// * `connect_addr` - The full WebSocket URI to connect to (e.g., `"ws://127.0.0.1:8080"`).
-/// * `telemetry_rx` - An `mpsc` receiver providing a stream of `TelemetryEnvelope` packets
-///   generated by various satellite subsystems.
-/// * `command_tx` - An `mpsc` sender used to route parsed commands from the GC
-///   down to the satellite's command arbiter.
-pub async fn run_websocket_client(
+pub async fn run_quic_client(
     mut telemetry_rx: mpsc::Receiver<TelemetryEnvelope>,
     command_tx: mpsc::Sender<LocalCommand>,
     network_config: NetworkConfig,
 ) {
     let reconnect_delay = Duration::from_secs(3);
-    let watchdog_duration = Duration::from_secs(10);
-    let mut ping_interval = interval(Duration::from_secs(3));
 
-    let connect_address_string = format!(
-        "ws://{}:{}",
-        network_config.ground_station_ip, network_config.telemetry_port
-    );
-    let connect_address = connect_address_string.as_str();
+    let remote_ip: IpAddr = match network_config.ground_station_ip.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            error!(
+                "Invalid ground_station_ip '{}': {e}",
+                network_config.ground_station_ip
+            );
+            return;
+        }
+    };
+    let remote_addr = SocketAddr::new(remote_ip, network_config.telemetry_port);
+
+    let bind_addr = if remote_addr.is_ipv6() {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    };
+
+    let mut endpoint = match Endpoint::client(bind_addr) {
+        Ok(ep) => ep,
+        Err(e) => {
+            error!("Failed to bind QUIC client endpoint on {bind_addr}: {e}");
+            return;
+        }
+    };
+
+    let client_cfg = match build_client_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            error!("Failed to build QUIC client config: {e}");
+            return;
+        }
+    };
+    endpoint.set_default_client_config(client_cfg);
 
     loop {
-        info!("Attempting to connect to GCS server at {connect_address}");
+        info!("Attempting QUIC connection to GCS at {remote_addr}");
 
-        // Attempt to connect
-        let ws_stream = match connect_async(connect_address).await {
-            Ok((stream, _)) => stream,
+        let connecting = match endpoint.connect(remote_addr, "cubesat-gcs") {
+            Ok(c) => c,
             Err(e) => {
-                warn!("Connection failed: {e}. Retrying in {reconnect_delay:?}");
+                warn!("Failed to start QUIC handshake to {remote_addr}: {e}. Retrying...");
                 sleep(reconnect_delay).await;
                 continue;
             }
         };
 
-        info!("Connected to GCS!");
-        let (mut sender, mut receiver) = ws_stream.split();
-        let mut watchdog = Box::pin(sleep(watchdog_duration));
+        let conn = match connecting.await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("QUIC connection failed: {e}. Retrying in {reconnect_delay:?}");
+                sleep(reconnect_delay).await;
+                continue;
+            }
+        };
+
+        info!("Connected to GCS via QUIC!");
+
+        let mut telemetry_stream = match conn.open_uni().await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to open unidirectional telemetry stream: {e}");
+                conn.close(1u32.into(), b"stream open failed");
+                sleep(reconnect_delay).await;
+                continue;
+            }
+        };
+
+        let cmd_conn = conn.clone();
+        let cmd_tx = command_tx.clone();
+        let mut cmd_listener = tokio::spawn(async move { listen_uni_commands(cmd_conn, cmd_tx).await });
 
         loop {
             tokio::select! {
-                msg = receiver.next() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => {
-                            match serde_json::from_str::<CommandEnvelope>(&text) {
-                                Ok(cmd) => {
-                                    handle_command(cmd, &command_tx).await;
-                                }
-                                Err(e) => {
-                                    error!("Error: {e}, command: {text}");
-                                }
-                            }
-                        }
-                        Some(Ok(Message::Close(_))) | None => {
-                            warn!("Server disconnected.");
-                            break; // Break the inner loop to trigger a reconnect
-                        }
-                        Some(Ok(Message::Pong(_))) => {
-                            info!("Pong received, watchdog reset");
-                            watchdog = Box::pin(sleep(watchdog_duration));
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Forward internal broadcast telemetry to the Server
                 telemetry_opt = telemetry_rx.recv() => {
                     if let Some(telemetry) = telemetry_opt {
-                        match serde_json::to_string(&telemetry) {
-                            Ok(json) => {
-                                if sender.send(Message::Text(json.into())).await.is_err() {
-                                    warn!("Failed to send telemetry. Connection likely lost.");
-                                    break; // Break the inner loop to trigger a reconnect
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to serialize telemetry data: {e}");
-                            }
+                        if let Err(e) = write_frame(&mut telemetry_stream, &telemetry).await {
+                            warn!("Failed to send telemetry over QUIC: {e}");
+                            break;
                         }
                     } else {
-                        // If the internal mpsc channel closes, the main app is shutting down
-                        warn!("Internal telemetry channel closed. Shutting down client.");
+                        warn!("Internal telemetry channel closed. Shutting down QUIC client.");
+                        let _ = telemetry_stream.finish();
+                        conn.close(0u32.into(), b"shutdown");
+                        cmd_listener.abort();
                         return;
                     }
                 }
 
-                _ = ping_interval.tick() => {
-                    if let Err(e) = sender.send(Message::Ping(Bytes::from(""))).await {
-                        println!("Failed to send ping: {e}");
-                        break;
+                res = &mut cmd_listener => {
+                    match res {
+                        Ok(Ok(())) => warn!("Command stream listener exited cleanly."),
+                        Ok(Err(e)) => warn!("Command stream listener error: {e}"),
+                        Err(e) => warn!("Command stream listener task joined with error: {e}"),
                     }
+                    break;
                 }
 
-
-                // If the watchdog fails
-                () = &mut watchdog => {
-                    warn!("No ping received from GCS in 10 seconds!");
-                    // Reset watchdog so it doesn't spam, or break here to force a TCP reconnect
-                    watchdog = Box::pin(sleep(watchdog_duration));
+                reason = conn.closed() => {
+                    warn!("QUIC connection closed: {reason}");
+                    break;
                 }
             }
         }
 
-        // Wait briefly before attempting to reconnect
+        cmd_listener.abort();
         sleep(reconnect_delay).await;
     }
 }
 
 pub async fn handle_command(command: CommandEnvelope, arbiter_tx: &mpsc::Sender<LocalCommand>) {
     match command {
-        CommandEnvelope::Gimbal(GimbalCommands::ManualOverride { pan, tilt }) => {
-            if let Err(e) = arbiter_tx
-                .send(LocalCommand::ManualOverride { pan, tilt })
-                .await
-            {
-                error!("Failed to forward manual override to Arbiter: {e}");
-            } else {
-                debug!("Forwarded Manual Override ({pan:.1}, {tilt:.1}) to Arbiter");
-            }
-        }
-
-        CommandEnvelope::Gimbal(GimbalCommands::SetTrackingMode(enabled)) => {
-            if let Err(e) = arbiter_tx
-                .send(LocalCommand::SetTrackingMode(enabled))
-                .await
-            {
-                error!("Failed to forward tracking mode to Arbiter: {e}");
-            } else {
-                info!("Forwarded Tracking Mode toggle ({enabled}) to Arbiter");
-            }
-        }
-
-        CommandEnvelope::Gimbal(GimbalCommands::TrimPan(val)) => {
-            info!("Received command to change gimbal pan by {val:1} degrees");
-        }
-
-        CommandEnvelope::Gimbal(_) => {
-            warn!("Received unhandled Gimbal command");
-        }
-
         _ => {
-            debug!("Handled non-gimbal command");
+            debug!("Recieved command:\n\t{command:#?}");
         }
     }
 }

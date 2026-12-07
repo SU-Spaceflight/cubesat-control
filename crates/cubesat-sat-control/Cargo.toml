@@ -4,9 +4,75 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+cubesat-protocol = { path = "../cubesat-protocol" }
 anyhow.workspace = true
-cubesat-protocol = { path = "../cubesat-protocol"}
+config.workspace = true
+rand.workspace = true
+rppal.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+postcard.workspace = true
+image = "0.25.10"
+quinn = "0.11.12"
+rustls = "0.23.47"
+rqrr = "0.11.0"
+nalgebra = "0.35.0"
+imageproc = "0.27.0"
+
+[features]
+default = []
+save_debug_frames = []
+enable_hardware = []
 
 [lints]
 workspace = true
+
+# [package]
+# name = "cubesat-control"
+# version = "0.1.0"
+# edition = "2024"
+# 
+# [dependencies]
+# config = "0.15.27"
+# futures-util = "0.3.34"
+# rand = { version = "0.10.3", features = ["chacha"] }
+# rppal = "0.22.1"
+# serde = { version = "1.0.229", features = ["derive"] }
+# serde_json = "1.0.151"
+# tokio = { version = "1.53.2", features = ["full"] }
+# tokio-tungstenite = {version = "0.30.0", features = ["native-tls"] }
+# tracing = "0.1.44"
+# tracing-appender = "0.2.5"
+# tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# 
+# [dependencies.opencv]
+# version = "0.101.1"
+# default-features = false
+# features = ["imgproc", "imgcodecs", "wechat_qrcode"]
+# 
+# [features]
+# default = []
+# save_debug_frames = []
+# old_cv = []
+# enable_hardware = []
+# 
+# [lints.clippy]
+# pedantic = { level = "warn", priority = -1 }
+# nursery = { level = "warn", priority = -1 }
+# unwrap_used = "deny"
+# expect_used = "deny"
+# indexing_slicing = "warn"
+# arithmetic_side_effects = "warn"
+# unreachable = "warn"
+# unimplemented = "warn"
+# unchecked_time_subtraction = "warn"
+# todo = "warn"
+# string_slice = "warn"
+# panic_in_result_fn = "warn"
+# panic = "warn"
+# exit = "warn"
+# as_conversions = "warn"

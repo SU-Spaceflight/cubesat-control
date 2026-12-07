@@ -4,12 +4,16 @@
     clippy::cast_possible_wrap,
     clippy::arithmetic_side_effects
 )]
+
 use std::fs;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use opencv::{core::Mat, imgproc, prelude::*};
+use cubesat_protocol::{Point, TargetingTele, TelemetryData, TelemetryEnvelope};
+use image::{GrayImage, Rgb, RgbImage};
+use imageproc::drawing::draw_filled_circle_mut;
+use imageproc::region_labelling::{Connectivity, connected_components};
+use nalgebra::Point2;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, watch},
@@ -18,12 +22,8 @@ use tokio::{
 };
 use tracing::{error, warn};
 
-use crate::protocol::{TargetingTele, TelemetryData, TelemetryEnvelope};
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
-pub struct Point {
-    pub x: f32,
-    pub y: f32,
+fn to_protocol_point(pt: Point2<f32>) -> Point {
+    Point { x: pt.x, y: pt.y }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
@@ -35,10 +35,66 @@ pub struct CvOutput {
 
 #[derive(Clone)]
 pub struct RawFrame {
-    pub image: Arc<Mutex<Mat>>,
+    pub image: Arc<RgbImage>,
 }
 
-#[allow(clippy::too_many_lines)]
+fn detect_target_qr(rgb: &RgbImage) -> Option<Point2<f32>> {
+    let gray: GrayImage = image::imageops::grayscale(rgb);
+    let mut prepared = rqrr::PreparedImage::prepare(gray);
+    let grids = prepared.detect_grids();
+
+    let first_grid = grids.first()?;
+    let corners = first_grid.bounds;
+    let sum = corners
+        .iter()
+        .fold(Point2::new(0.0_f32, 0.0_f32), |acc, pt| {
+            Point2::new(acc.x + (pt.x as f32), acc.y + (pt.y as f32))
+        });
+    let count = corners.len().max(1) as f32;
+    Some(Point2::new(sum.x / count, sum.y / count))
+}
+
+#[allow(clippy::many_single_char_names)]
+fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Threshold strong red pixels (R >= 180 and clearly ahead of G/B)
+    let mut mask = GrayImage::new(w, h);
+    for (x, y, px) in rgb.enumerate_pixels() {
+        let [r, g, b] = px.0;
+        let is_red = r >= 180 && r.saturating_sub(g) >= 80 && r.saturating_sub(b) >= 80;
+        if is_red {
+            mask.put_pixel(x, y, image::Luma([255u8]));
+        }
+    }
+
+    let labels = connected_components(&mask, Connectivity::Eight, image::Luma([0u8]));
+    let mut sums: std::collections::HashMap<u32, (f64, f64, u64)> =
+        std::collections::HashMap::new();
+
+    for (x, y, lbl) in labels.enumerate_pixels() {
+        let id = lbl.0[0];
+        if id == 0 {
+            continue;
+        }
+        let entry = sums.entry(id).or_insert((0.0, 0.0, 0));
+        entry.0 += f64::from(x);
+        entry.1 += f64::from(y);
+        entry.2 += 1;
+    }
+
+    sums.into_values()
+        .filter(|(_, _, count)| *count >= 2)
+        .max_by_key(|(_, _, count)| *count)
+        .map(|(sx, sy, count)| {
+            let c = count as f32;
+            Point2::new((sx as f32) / c, (sy as f32) / c)
+        })
+}
+
 pub fn spawn_cv_pipeline(
     mut rx: watch::Receiver<RawFrame>,
     tx: watch::Sender<CvOutput>,
@@ -48,11 +104,11 @@ pub fn spawn_cv_pipeline(
     }
 
     tokio::spawn(async move {
-        let mut frame_counter = 0;
+        let mut frame_counter: u64 = 0;
 
         let mut last_target: Option<Point> = None;
-        let alpha = 0.8; // Smoothing factor
-        let jump_threshold = 100.0; // How many pixels must the target position move in one frame for the CV to jump directly there and not smooth the motion
+        let alpha = 0.8_f32;
+        let jump_threshold = 100.0_f32;
 
         loop {
             if rx.changed().await.is_err() {
@@ -67,139 +123,14 @@ pub fn spawn_cv_pipeline(
             let start_cv = Instant::now();
 
             let (raw_target_point, raw_laser_point) = tokio::task::spawn_blocking(move || {
-                let Ok(mat) = compute_frame.image.lock() else {
-                    return (None, None);
-                };
-                if mat.empty() {
+                let rgb = compute_frame.image.as_ref();
+                if rgb.width() == 0 || rgb.height() == 0 {
                     return (None, None);
                 }
 
-                let mut gray = opencv::core::Mat::default();
-                let mut edges = opencv::core::Mat::default();
-
-                #[cfg(feature = "old_cv")]
-                {
-                    let _ = imgproc::cvt_color(&*mat, &mut gray, imgproc::COLOR_BGR2GRAY, 0);
-                }
-                #[cfg(not(feature = "old_cv"))]
-                {
-                    let _ = imgproc::cvt_color(
-                        &*mat,
-                        &mut gray,
-                        imgproc::COLOR_BGR2GRAY,
-                        0,
-                        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-                    );
-                }
-
-                let _ = imgproc::canny(&gray, &mut edges, 50.0, 150.0, 3, false);
-
-                let mut contours =
-                    opencv::core::Vector::<opencv::core::Vector<opencv::core::Point2i>>::new();
-                let _ = imgproc::find_contours(
-                    &edges,
-                    &mut contours,
-                    imgproc::RETR_LIST,
-                    imgproc::CHAIN_APPROX_SIMPLE,
-                    opencv::core::Point2i::new(0, 0),
-                );
-
-                let mut valid_ellipses = Vec::new();
-                for i in 0..contours.len() {
-                    if let Ok(contour) = contours.get(i)
-                        && contour.len() >= 5
-                        && let Ok(ellipse) = imgproc::fit_ellipse(&contour)
-                    {
-                        let area =
-                            ellipse.size.width * ellipse.size.height * std::f32::consts::PI / 4.0;
-                        // Generic ellipse size bounds
-                        // TODO Test if these bounds are correct for the actual application
-                        if (100.0..100_000.0).contains(&area) {
-                            valid_ellipses.push((ellipse, area));
-                        }
-                    }
-                }
-
-                let center_tolerance = 5.0; // How close do two ellipse centers need to be to consider them to be concentric
-                let mut found_point = None;
-
-                for i in 0..valid_ellipses.len() {
-                    for j in (i + 1)..valid_ellipses.len() {
-                        let Some(&(e1, area1)) = valid_ellipses.get(i) else {
-                            continue;
-                        };
-                        let Some(&(e2, area2)) = valid_ellipses.get(j) else {
-                            continue;
-                        };
-
-                        let dx = e1.center.x - e2.center.x;
-                        let dy = e1.center.y - e2.center.y;
-                        let distance = dx.hypot(dy);
-
-                        // Centers are in the same place and the area difference between them is large enough. (Making sure it's not detecting the same ellipse twice)
-                        if distance < center_tolerance && (area1 - area2).abs() > 500.0 {
-                            found_point = Some(Point {
-                                x: f32::midpoint(e1.center.x, e2.center.x),
-                                y: f32::midpoint(e1.center.y, e2.center.y),
-                            });
-                            break;
-                        }
-                    }
-                    if found_point.is_some() {
-                        break;
-                    }
-                }
-
-                let mut hsv = opencv::core::Mat::default();
-                #[cfg(feature = "old_cv")]
-                {
-                    let _ = imgproc::cvt_color(&*mat, &mut hsv, imgproc::COLOR_BGR2HSV, 0);
-                }
-                #[cfg(not(feature = "old_cv"))]
-                {
-                    let _ = imgproc::cvt_color(
-                        &*mat,
-                        &mut hsv,
-                        imgproc::COLOR_BGR2HSV,
-                        0,
-                        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
-                    );
-                }
-
-                // Two masks are needed because HSV wraps around at red, so we need a mask for the high values and one for the low values
-                let mut mask1 = opencv::core::Mat::default();
-                let mut mask2 = opencv::core::Mat::default();
-                let mut laser_mask = opencv::core::Mat::default();
-
-                let lower_red1 = opencv::core::Scalar::new(0.0, 150.0, 150.0, 0.0);
-                let upper_red1 = opencv::core::Scalar::new(10.0, 255.0, 255.0, 0.0);
-                let _ = opencv::core::in_range(&hsv, &lower_red1, &upper_red1, &mut mask1);
-
-                let lower_red2 = opencv::core::Scalar::new(160.0, 150.0, 150.0, 0.0);
-                let upper_red2 = opencv::core::Scalar::new(180.0, 255.0, 255.0, 0.0);
-                let _ = opencv::core::in_range(&hsv, &lower_red2, &upper_red2, &mut mask2);
-
-                let _ = opencv::core::bitwise_or(
-                    &mask1,
-                    &mask2,
-                    &mut laser_mask,
-                    &opencv::core::no_array(),
-                );
-
-                let laser_point = imgproc::moments(&laser_mask, true).map_or(None, |moments| {
-                    if moments.m00 > 0.0 {
-                        Some(Point {
-                            x: (moments.m10 / moments.m00) as f32,
-                            y: (moments.m01 / moments.m00) as f32,
-                        })
-                    } else {
-                        None
-                    }
-                });
-
-                drop(mat);
-
-                (found_point, laser_point)
+                let target = detect_target_qr(rgb).map(to_protocol_point);
+                let laser = detect_laser_spot(rgb).map(to_protocol_point);
+                (target, laser)
             })
             .await
             .unwrap_or((None, None));
@@ -229,25 +160,19 @@ pub fn spawn_cv_pipeline(
 
             last_target = filtered_target_point;
 
-            if cfg!(feature = "save_debug_frames")
-                && let Ok(mut mat) = frame_wrapper.image.lock()
-            {
+            if cfg!(feature = "save_debug_frames") {
+                let mut debug_img = (*frame_wrapper.image).clone();
                 if let Some(pt) = filtered_target_point {
-                    let _ = imgproc::circle(
-                        &mut *mat,
-                        opencv::core::Point2i::new(pt.x as i32, pt.y as i32),
+                    draw_filled_circle_mut(
+                        &mut debug_img,
+                        (pt.x as i32, pt.y as i32),
                         5,
-                        opencv::core::Scalar::new(0.0, 255.0, 0.0, 0.0),
-                        -1,
-                        imgproc::LINE_8,
-                        0,
+                        Rgb([0u8, 255u8, 0u8]),
                     );
                 }
 
                 let filename = format!("debug_frames/frame_{frame_counter:05}.jpg");
-                if let Err(e) =
-                    opencv::imgcodecs::imwrite(&filename, &*mat, &opencv::core::Vector::new())
-                {
+                if let Err(e) = debug_img.save(&filename) {
                     tracing::error!("Failed to save debug frame {filename}: {e}");
                 }
             }
