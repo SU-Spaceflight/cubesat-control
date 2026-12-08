@@ -1,6 +1,6 @@
 [network]
 ground_station_ip = "127.0.0.1"
-telemetry_port = 8080
+telemetry_port = 9095
 
 [hardware.pan_servo]
 pin = 18

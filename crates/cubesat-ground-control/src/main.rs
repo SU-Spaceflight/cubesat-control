@@ -1,18 +1,57 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use cubesat_protocol::{DEFAULT_MAX_FRAME_BYTES, TelemetryEnvelope, decode_postcard};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Endpoint, RecvStream, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tracing::{debug, error, info, level_filters::LevelFilter, warn};
+use tracing::{error, info, level_filters::LevelFilter, warn};
 use tracing_appender::rolling::Rotation;
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
 
-const LISTEN_PORT: u16 = 5000;
+const LISTEN_PORT: u16 = 9095;
 const SERVER_NAME: &str = "cubesat-gcs";
-const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const ALPN_PROTOCOL: &[u8] = b"cubesat-gcs";
+
+async fn read_frame<T: for<'de> serde::Deserialize<'de>>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len > DEFAULT_MAX_FRAME_BYTES {
+        bail!("Incoming postcard frame too large: {len} bytes");
+    }
+
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    let decoded = decode_postcard::<T>(&buf).context("Failed to deserialize postcard frame")?;
+    Ok(Some(decoded))
+}
+
+async fn recv_uni_stream(peer: SocketAddr, stream_id: quinn::StreamId, mut recv: RecvStream) {
+    loop {
+        match read_frame::<TelemetryEnvelope>(&mut recv).await {
+            Ok(Some(telemetry)) => {
+                info!("Telemetry from {peer} (stream {stream_id}): {telemetry:?}");
+            }
+            Ok(None) => {
+                info!("Unidirectional stream {stream_id} from {peer} finished cleanly.");
+                break;
+            }
+            Err(e) => {
+                warn!("Error reading telemetry frame from {peer} (stream {stream_id}): {e}");
+                break;
+            }
+        }
+    }
+}
 
 fn build_server_config() -> Result<ServerConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -37,34 +76,6 @@ fn build_server_config() -> Result<ServerConfig> {
     );
 
     Ok(ServerConfig::with_crypto(quic_crypto))
-}
-
-async fn recv_uni_stream(peer: SocketAddr, stream_id: quinn::StreamId, mut recv: RecvStream) {
-    let mut buf = vec![0u8; MAX_CHUNK_BYTES];
-
-    #[allow(clippy::indexing_slicing)]
-    loop {
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) => {
-                debug!(
-                    "Received {n} bytes from {peer} on uni stream {stream_id}: {:02x?}",
-                    &buf[..n]
-                );
-                info!(
-                    "Telemetry chunk from {peer} (stream {stream_id}): {n} bytes | lossy_utf8={:?}",
-                    String::from_utf8_lossy(&buf[..n])
-                );
-            }
-            Ok(None) => {
-                info!("Unidirectional stream {stream_id} from {peer} finished cleanly.");
-                break;
-            }
-            Err(e) => {
-                warn!("Error reading unidirectional stream {stream_id} from {peer}: {e}");
-                break;
-            }
-        }
-    }
 }
 
 async fn handle_connection(conn: Connection) {
