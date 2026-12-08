@@ -67,7 +67,7 @@ Configuration layers are merged in order (later layers override earlier ones):
 Example override of Ground Control IP and port:
 
 ```bash
-SAT__NETWORK__GROUND_STATION_IP="192.168.1.100" SAT__NETWORK__TELEMETRY_PORT="8080" \
+SAT__NETWORK__GROUND_STATION_IP="192.168.1.100" SAT__NETWORK__TELEMETRY_PORT="9095" \
   cargo run -p cubesat-sat-control --release
 ```
 

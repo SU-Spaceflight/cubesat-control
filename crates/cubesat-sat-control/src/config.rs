@@ -90,7 +90,7 @@ mod tests {
             .expect("embedded config should match SatelliteConfig schema");
 
         assert!(!cfg.hardware.laser.default_enabled);
-        assert_eq!(cfg.network.telemetry_port, 8080);
+        assert_eq!(cfg.network.telemetry_port, 9095);
         assert!(cfg.control.pan_pid.kp > 0.0);
         assert!(cfg.control.tilt_pid.kp > 0.0);
     }
