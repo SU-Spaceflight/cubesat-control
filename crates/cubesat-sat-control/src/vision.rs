@@ -249,9 +249,41 @@ fn fit_contour_ellipse(
     })
 }
 
+/// Interval at which aggregated CV pipeline stage timings are written to the saved debug logs.
+const CV_SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Per-stage timing breakdown (in milliseconds) for profiling the CV pipeline.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CvStageTimingsMs {
+    pub grayscale: f64,
+    pub clean_gray: f64,
+    pub integral: f64,
+    pub adaptive_thresh: f64,
+    pub contours: f64,
+    pub fit_ellipses: f64,
+    pub cluster: f64,
+    pub qr_roi_1x: f64,
+    pub qr_roi_2x: f64,
+    pub qr_full_1x: f64,
+    pub qr_full_2x: f64,
+    pub qr_fusion: f64,
+    pub laser_scan: f64,
+    pub laser_cc: f64,
+    pub worker_total: f64,
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
 /// Builds a binary dark-stroke foreground mask using an integral-image local adaptive threshold,
 /// masking out strong red laser pixels so the laser dot cannot perturb ring contours.
-fn build_dark_stroke_mask(rgb: &RgbImage, gray: &GrayImage) -> GrayImage {
+fn build_dark_stroke_mask(
+    rgb: &RgbImage,
+    gray: &GrayImage,
+    timings: &mut CvStageTimingsMs,
+) -> GrayImage {
+    let t_clean = Instant::now();
     let (width, height) = rgb.dimensions();
     let mut cleaned_gray = GrayImage::new(width, height);
 
@@ -268,8 +300,13 @@ fn build_dark_stroke_mask(rgb: &RgbImage, gray: &GrayImage) -> GrayImage {
             cleaned_gray.put_pixel(px, py, Luma([lum]));
         }
     }
+    timings.clean_gray = elapsed_ms(t_clean);
 
+    let t_int = Instant::now();
     let integral = integral_image::<_, u64>(&cleaned_gray);
+    timings.integral = elapsed_ms(t_int);
+
+    let t_thr = Instant::now();
     let radius = (width.min(height) / 28).max(10);
     let contrast_margin = 20_u64;
     let mut mask = GrayImage::new(width, height);
@@ -291,25 +328,30 @@ fn build_dark_stroke_mask(rgb: &RgbImage, gray: &GrayImage) -> GrayImage {
             }
         }
     }
+    timings.adaptive_thresh = elapsed_ms(t_thr);
 
     mask
 }
 
 /// Primary target detector: finds concentric planar-distorted bullseye rings and returns their
 /// shared center alongside the matched `FittedEllipse` ring contours.
-#[must_use]
-pub fn detect_bullseye_concentric(
+fn detect_bullseye_concentric_timed(
     rgb: &RgbImage,
     gray: &GrayImage,
+    timings: &mut CvStageTimingsMs,
 ) -> Option<(Point2<f32>, Vec<FittedEllipse>)> {
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
 
-    let mask = build_dark_stroke_mask(rgb, gray);
-    let contours = find_contours::<i32>(&mask);
+    let mask = build_dark_stroke_mask(rgb, gray, timings);
 
+    let t_contours = Instant::now();
+    let contours = find_contours::<i32>(&mask);
+    timings.contours = elapsed_ms(t_contours);
+
+    let t_fit = Instant::now();
     let mut ellipses: Vec<FittedEllipse> = Vec::new();
     for contour in &contours {
         if matches!(contour.border_type, BorderType::Outer | BorderType::Hole)
@@ -318,8 +360,11 @@ pub fn detect_bullseye_concentric(
             ellipses.push(el);
         }
     }
+    timings.fit_ellipses = elapsed_ms(t_fit);
 
+    let t_cluster = Instant::now();
     if ellipses.len() < 2 {
+        timings.cluster = elapsed_ms(t_cluster);
         return None;
     }
 
@@ -375,6 +420,7 @@ pub fn detect_bullseye_concentric(
             best_cluster = Some((score, center, members));
         }
     }
+    timings.cluster = elapsed_ms(t_cluster);
 
     best_cluster.map(|(_, pt, rings)| (pt, rings))
 }
@@ -480,10 +526,10 @@ fn detect_qr_with_transform(
 ///
 /// When `bullseye_hint` is available, searches a compact upper-right ROI first (`1x` then `2x`)
 /// for `< 2 ms` per-frame detection before falling back to full-frame search.
-#[must_use]
-pub fn detect_qr_fiducial(
+fn detect_qr_fiducial_timed(
     gray: &GrayImage,
     bullseye_hint: Option<(Point2<f32>, f64)>,
+    timings: &mut CvStageTimingsMs,
 ) -> Option<QrFiducialDetection> {
     let (w, h) = gray.dimensions();
 
@@ -497,35 +543,44 @@ pub fn detect_qr_fiducial(
         let crop_h = (span + span / 4).min(h.saturating_sub(y0));
 
         if crop_w >= 32 && crop_h >= 32 {
+            let t_roi1 = Instant::now();
             let sub = image::imageops::crop_imm(gray, x0, y0, crop_w, crop_h).to_image();
-            if let Some(found) =
-                detect_qr_with_transform(sub.clone(), f64::from(x0), f64::from(y0), 1.0)
-            {
-                return Some(found);
+            let found_1x = detect_qr_with_transform(sub.clone(), f64::from(x0), f64::from(y0), 1.0);
+            timings.qr_roi_1x = elapsed_ms(t_roi1);
+            if found_1x.is_some() {
+                return found_1x;
             }
+
+            let t_roi2 = Instant::now();
             let upscaled = image::imageops::resize(
                 &sub,
                 crop_w * 2,
                 crop_h * 2,
                 image::imageops::FilterType::Triangle,
             );
-            if let Some(found) =
-                detect_qr_with_transform(upscaled, f64::from(x0), f64::from(y0), 0.5)
-            {
-                return Some(found);
+            let found_2x = detect_qr_with_transform(upscaled, f64::from(x0), f64::from(y0), 0.5);
+            timings.qr_roi_2x = elapsed_ms(t_roi2);
+            if found_2x.is_some() {
+                return found_2x;
             }
         }
     }
 
-    if let Some(found) = detect_qr_with_transform(gray.clone(), 0.0, 0.0, 1.0) {
-        return Some(found);
+    let t_full1 = Instant::now();
+    let found_full1 = detect_qr_with_transform(gray.clone(), 0.0, 0.0, 1.0);
+    timings.qr_full_1x = elapsed_ms(t_full1);
+    if found_full1.is_some() {
+        return found_full1;
     }
 
     if bullseye_hint.is_none() && w <= 1600 && h <= 1200 {
+        let t_full2 = Instant::now();
         let upscaled =
             image::imageops::resize(gray, w * 2, h * 2, image::imageops::FilterType::Triangle);
-        if let Some(found) = detect_qr_with_transform(upscaled, 0.0, 0.0, 0.5) {
-            return Some(found);
+        let found_full2 = detect_qr_with_transform(upscaled, 0.0, 0.0, 0.5);
+        timings.qr_full_2x = elapsed_ms(t_full2);
+        if found_full2.is_some() {
+            return found_full2;
         }
     }
 
@@ -571,16 +626,31 @@ impl TargetDetector {
 
     /// Runs primary concentric bullseye detection and supplementary/backup QR fiducial detection.
     pub fn detect(&mut self, rgb: &RgbImage) -> TargetDetectionResult {
+        let mut dummy = CvStageTimingsMs::default();
+        self.detect_timed(rgb, &mut dummy)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn detect_timed(
+        &mut self,
+        rgb: &RgbImage,
+        timings: &mut CvStageTimingsMs,
+    ) -> TargetDetectionResult {
         let (w, h) = rgb.dimensions();
+
+        let t_gray = Instant::now();
         let gray: GrayImage = image::imageops::grayscale(rgb);
-        let bullseye_match = detect_bullseye_concentric(rgb, &gray);
+        timings.grayscale = elapsed_ms(t_gray);
+
+        let bullseye_match = detect_bullseye_concentric_timed(rgb, &gray, timings);
 
         let qr_hint = bullseye_match.as_ref().map(|(center, rings)| {
             let max_r = rings.iter().map(|r| r.semi_major).fold(60.0_f64, f64::max);
             (*center, max_r)
         });
 
-        let qr_opt = detect_qr_fiducial(&gray, qr_hint);
+        let qr_opt = detect_qr_fiducial_timed(&gray, qr_hint, timings);
+        let t_fusion = Instant::now();
         if let Some(ref qr) = qr_opt
             && let Some(ref text) = qr.payload
         {
@@ -590,7 +660,7 @@ impl TargetDetector {
         let qr_center = qr_opt.as_ref().map(|q| q.qr_center);
         let qr_corners = qr_opt.as_ref().map(|q| q.corners);
 
-        match (bullseye_match, qr_opt) {
+        let result = match (bullseye_match, qr_opt) {
             (Some((bullseye, rings)), Some(qr)) => {
                 let mut confirmed = false;
                 if let Some(h_inv) = qr.homography.try_inverse()
@@ -676,13 +746,21 @@ impl TargetDetector {
                 qr_confirmed: false,
                 used_qr_backup: false,
             },
-        }
+        };
+        timings.qr_fusion = elapsed_ms(t_fusion);
+        result
     }
 }
 
-#[allow(clippy::many_single_char_names)]
 #[must_use]
 pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
+    let mut dummy = CvStageTimingsMs::default();
+    detect_laser_spot_timed(rgb, &mut dummy)
+}
+
+#[allow(clippy::many_single_char_names)]
+fn detect_laser_spot_timed(rgb: &RgbImage, timings: &mut CvStageTimingsMs) -> Option<Point2<f32>> {
+    let t_scan = Instant::now();
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -704,11 +782,13 @@ pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
             max_y = max_y.max(y);
         }
     }
+    timings.laser_scan = elapsed_ms(t_scan);
 
     if red_coords.len() < 2 {
         return None;
     }
 
+    let t_cc = Instant::now();
     let roi_w = max_x - min_x + 1;
     let roi_h = max_y - min_y + 1;
     let mut mask = GrayImage::new(roi_w, roi_h);
@@ -730,13 +810,16 @@ pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
         entry.2 += 1;
     }
 
-    sums.into_values()
+    let res = sums
+        .into_values()
         .filter(|(_, _, count)| *count >= 2)
         .max_by_key(|(_, _, count)| *count)
         .map(|(sx, sy, count)| {
             let c = count as f32;
             Point2::new((sx as f32) / c, (sy as f32) / c)
-        })
+        });
+    timings.laser_cc = elapsed_ms(t_cc);
+    res
 }
 
 fn draw_thick_segment(img: &mut RgbImage, start: (f32, f32), end: (f32, f32), color: Rgb<u8>) {
@@ -1140,6 +1223,57 @@ fn smooth_target_point(
     }
 }
 
+fn log_periodic_cv_summary(
+    frame_num: u64,
+    window_elapsed: Duration,
+    window: &[(f64, CvStageTimingsMs)],
+) {
+    if window.is_empty() {
+        return;
+    }
+
+    let frame_count = window.len();
+    let count_f = frame_count as f64;
+    let avg = |f: fn(&CvStageTimingsMs) -> f64| -> f64 {
+        window.iter().map(|(_, t)| f(t)).sum::<f64>() / count_f
+    };
+    let avg_wall = window.iter().map(|(w, _)| *w).sum::<f64>() / count_f;
+    let max_wall = window.iter().map(|(w, _)| *w).fold(0.0_f64, f64::max);
+    let elapsed_secs = window_elapsed.as_secs_f64().max(1e-3);
+    let achieved_fps = count_f / elapsed_secs;
+    let capacity_fps = 1000.0 / avg_wall.max(1e-3);
+
+    debug!(
+        "CV timing summary ({frame_count} frames in {elapsed_secs:.1}s @ {achieved_fps:.1} FPS | avg={avg_wall:.2}ms [{capacity_fps:.1} FPS cap] max={max_wall:.2}ms | total_frames={frame_num}):\n  \
+         1. grayscale:        {:5.2} ms\n  \
+         2. clean_gray(red):  {:5.2} ms\n  \
+         3. integral_image:   {:5.2} ms\n  \
+         4. adaptive_thresh:  {:5.2} ms\n  \
+         5. find_contours:    {:5.2} ms\n  \
+         6. fit_ellipses:     {:5.2} ms\n  \
+         7. cluster_rings:    {:5.2} ms\n  \
+         8. qr (roi1/roi2/f1/f2/fuse): {:5.2} / {:5.2} / {:5.2} / {:5.2} / {:5.2} ms\n  \
+         9. laser (scan/cc):  {:5.2} / {:5.2} ms\n  \
+         10. worker_total:    {:5.2} ms (async/pool overhead: {:5.2} ms)",
+        avg(|t| t.grayscale),
+        avg(|t| t.clean_gray),
+        avg(|t| t.integral),
+        avg(|t| t.adaptive_thresh),
+        avg(|t| t.contours),
+        avg(|t| t.fit_ellipses),
+        avg(|t| t.cluster),
+        avg(|t| t.qr_roi_1x),
+        avg(|t| t.qr_roi_2x),
+        avg(|t| t.qr_full_1x),
+        avg(|t| t.qr_full_2x),
+        avg(|t| t.qr_fusion),
+        avg(|t| t.laser_scan),
+        avg(|t| t.laser_cc),
+        avg(|t| t.worker_total),
+        (avg_wall - avg(|t| t.worker_total)).max(0.0),
+    );
+}
+
 pub fn spawn_cv_pipeline(
     mut rx: watch::Receiver<RawFrame>,
     mut cv_enabled_rx: watch::Receiver<bool>,
@@ -1153,6 +1287,8 @@ pub fn spawn_cv_pipeline(
         let mut frame_counter: u64 = 0;
         let mut last_target: Option<Point> = None;
         let mut detector = TargetDetector::new();
+        let mut timing_window: Vec<(f64, CvStageTimingsMs)> = Vec::with_capacity(200);
+        let mut last_summary_time = Instant::now();
 
         loop {
             tokio::select! {
@@ -1165,6 +1301,8 @@ pub fn spawn_cv_pipeline(
                 res = cv_enabled_rx.changed() => {
                     if res.is_ok() && !*cv_enabled_rx.borrow() {
                         last_target = None;
+                        timing_window.clear();
+                        last_summary_time = Instant::now();
                         let _ = tx.send(CvOutput::empty());
                     }
                     continue;
@@ -1185,12 +1323,15 @@ pub fn spawn_cv_pipeline(
             let compute_frame = frame_wrapper.clone();
             let start_cv = Instant::now();
 
-            let Ok((returned_detector, det_res, raw_laser_point)) =
+            let Ok((returned_detector, det_res, raw_laser_point, stage_timings)) =
                 tokio::task::spawn_blocking(move || {
+                    let t_worker = Instant::now();
+                    let mut timings = CvStageTimingsMs::default();
                     let rgb = compute_frame.image.as_ref();
-                    let det = detector.detect(rgb);
-                    let laser = detect_laser_spot(rgb).map(to_protocol_point);
-                    (detector, det, laser)
+                    let det = detector.detect_timed(rgb, &mut timings);
+                    let laser = detect_laser_spot_timed(rgb, &mut timings).map(to_protocol_point);
+                    timings.worker_total = elapsed_ms(t_worker);
+                    (detector, det, laser, timings)
                 })
                 .await
             else {
@@ -1201,6 +1342,14 @@ pub fn spawn_cv_pipeline(
             detector = returned_detector;
 
             let duration = start_cv.elapsed();
+            timing_window.push((duration.as_secs_f64() * 1000.0, stage_timings));
+            let window_elapsed = last_summary_time.elapsed();
+            if window_elapsed >= CV_SUMMARY_INTERVAL {
+                log_periodic_cv_summary(frame_counter, window_elapsed, &timing_window);
+                timing_window.clear();
+                last_summary_time = Instant::now();
+            }
+
             trace!("CV Frame processed in {duration:?}");
             if duration > Duration::from_millis(50) {
                 warn!("CV processing lagging: took {duration:?}");
