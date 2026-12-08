@@ -17,8 +17,8 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 postcard.workspace = true
 image = "0.25.10"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
+quinn.workspace = true
 rqrr = "0.11.0"
 nalgebra = "0.35.0"
 imageproc = "0.27.0"
