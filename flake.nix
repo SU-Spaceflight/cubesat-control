@@ -170,6 +170,15 @@
         rustTarget = env.nativeMuslTarget;
         pkgName = "cubesat-ground-control";
       };
+
+      cubesat-ground-control-aarch64 = mkStaticRustBin {
+        buildPkgs = env.pkgs;
+        muslPkgs = env.crossMuslPkgs;
+        inherit (env) rustToolchain nativeMuslTarget;
+        rustTarget = env.crossMuslTarget;
+        pkgName = "cubesat-ground-control";
+        pname = "cubesat-ground-control-aarch64";
+      };
     });
 
     devShells = forAllSystems (system: let

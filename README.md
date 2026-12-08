@@ -116,6 +116,10 @@ nix build .#cubesat-sat-control-aarch64
 
 # Cross-compiled aarch64 static musl binary WITH Raspberry Pi hardware support (rppal PWM/GPIO + thermal sysfs)
 nix build .#cubesat-sat-control-rpi
+
+# Ground Control Station static musl binaries (native x86_64 and cross-compiled aarch64)
+nix build .#cubesat-ground-control
+nix build .#cubesat-ground-control-aarch64
 ```
 
 Because the output binary in `./result/bin/cubesat-sat-control` is statically linked against `musl` and embeds default configuration, deploying to the Raspberry Pi CM4 requires copying only the single binary:

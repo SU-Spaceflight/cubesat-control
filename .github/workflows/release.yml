@@ -1,4 +1,4 @@
-name: Release CubeSat Controller
+name: Release CubeSat Control
 
 on:
   push:
@@ -40,13 +40,29 @@ jobs:
       matrix:
         include:
           - flake_attr: cubesat-sat-control
+            bin_name: cubesat-sat-control
+            config_path: crates/cubesat-sat-control/config/config.toml
             archive_name: cubesat-sat-control-x86_64-linux-musl
             expected_arch: "x86-64"
           - flake_attr: cubesat-sat-control-aarch64
+            bin_name: cubesat-sat-control
+            config_path: crates/cubesat-sat-control/config/config.toml
             archive_name: cubesat-sat-control-aarch64-linux-musl
             expected_arch: "ARM aarch64"
           - flake_attr: cubesat-sat-control-rpi
+            bin_name: cubesat-sat-control
+            config_path: crates/cubesat-sat-control/config/config.toml
             archive_name: cubesat-sat-control-aarch64-linux-musl-rpi
+            expected_arch: "ARM aarch64"
+          - flake_attr: cubesat-ground-control
+            bin_name: cubesat-ground-control
+            config_path: crates/cubesat-ground-control/config/config.toml
+            archive_name: cubesat-ground-control-x86_64-linux-musl
+            expected_arch: "x86-64"
+          - flake_attr: cubesat-ground-control-aarch64
+            bin_name: cubesat-ground-control
+            config_path: crates/cubesat-ground-control/config/config.toml
+            archive_name: cubesat-ground-control-aarch64-linux-musl
             expected_arch: "ARM aarch64"
 
     steps:
@@ -63,7 +79,7 @@ jobs:
 
       - name: Verify Static ELF Linkage
         run: |
-          file_info="$(file -L result/bin/cubesat-sat-control)"
+          file_info="$(file -L "result/bin/${{ matrix.bin_name }}")"
           echo "$file_info"
           echo "$file_info" | grep -q "${{ matrix.expected_arch }}"
           echo "$file_info" | grep -Eq "statically linked|static-pie linked"
@@ -71,10 +87,13 @@ jobs:
       - name: Package Release Archive
         run: |
           pkg_dir="dist/${{ matrix.archive_name }}"
-          mkdir -p "$pkg_dir/config"
-          cp -L result/bin/cubesat-sat-control "$pkg_dir/cubesat-sat-control"
-          chmod +x "$pkg_dir/cubesat-sat-control"
-          cp crates/cubesat-sat-control/config/config.toml "$pkg_dir/config/config.toml"
+          mkdir -p "$pkg_dir"
+          cp -L "result/bin/${{ matrix.bin_name }}" "$pkg_dir/${{ matrix.bin_name }}"
+          chmod +x "$pkg_dir/${{ matrix.bin_name }}"
+          if [ -n "${{ matrix.config_path }}" ] && [ -f "${{ matrix.config_path }}" ]; then
+            mkdir -p "$pkg_dir/config"
+            cp "${{ matrix.config_path }}" "$pkg_dir/config/config.toml"
+          fi
           tar -czvf "${{ matrix.archive_name }}.tar.gz" -C dist "${{ matrix.archive_name }}"
 
       - name: Upload Build Artifact
@@ -93,19 +112,19 @@ jobs:
       - name: Download Release Artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: cubesat-sat-control-*
+          pattern: cubesat-*-control-*
           merge-multiple: true
 
       - name: Generate SHA256 Checksums
         run: |
-          sha256sum cubesat-sat-control-*.tar.gz > SHA256SUMS
+          sha256sum cubesat-*-control-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            cubesat-sat-control-*.tar.gz
+            cubesat-*-control-*.tar.gz
             SHA256SUMS
           generate_release_notes: true
         env:
