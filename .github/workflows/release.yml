@@ -4,119 +4,109 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
-  build-x86_64:
-    name: Build x86_64
+  check:
+    name: Format, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libopencv-dev clang libclang-dev pkg-config
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Nix Binary Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
 
-      - name: Build
-        run: cargo build --release --features old_cv
+      - name: Check Formatting
+        run: nix develop -c cargo fmt --all -- --check
 
-      - name: Package Artifacts
-        run: |
-          mkdir -p dist/cubesat-x86_64/config
-          cp target/release/cubesat-control dist/cubesat-x86_64/
-          cp config/config.toml dist/cubesat-x86_64/config/
-          tar -czvf cubesat-x86_64.tar.gz -C dist cubesat-x86_64
+      - name: Run Clippy (All Targets & Features)
+        run: nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cubesat-x86_64
-          path: cubesat-x86_64.tar.gz
+      - name: Run Workspace Tests
+        run: nix develop -c cargo test --workspace
 
-  build-aarch64:
-    name: Build aarch64 (Raspberry Pi)
+  build:
+    name: Build (${{ matrix.archive_name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flake_attr: cubesat-sat-control
+            archive_name: cubesat-sat-control-x86_64-linux-musl
+            expected_arch: "x86-64"
+          - flake_attr: cubesat-sat-control-aarch64
+            archive_name: cubesat-sat-control-aarch64-linux-musl
+            expected_arch: "ARM aarch64"
+          - flake_attr: cubesat-sat-control-rpi
+            archive_name: cubesat-sat-control-aarch64-linux-musl-rpi
+            expected_arch: "ARM aarch64"
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cross-rs
-        uses: taiki-e/install-action@cross
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Build cross-compilation image
-        run: docker build -t cubesat-cross-image -f Dockerfile.cross .
+      - name: Nix Binary Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
 
-      - name: Build binary
-        run: cross build --target aarch64-unknown-linux-gnu --release --features old_cv
+      - name: Build Static musl Binary
+        run: nix build .#${{ matrix.flake_attr }} --print-build-logs
 
-      - name: Extract and Slim Libraries
+      - name: Verify Static ELF Linkage
         run: |
-          mkdir -p dist/cubesat-aarch64/{lib,config}
-          mkdir -p dist/tmp-lib
+          file_info="$(file -L result/bin/cubesat-sat-control)"
+          echo "$file_info"
+          echo "$file_info" | grep -q "${{ matrix.expected_arch }}"
+          echo "$file_info" | grep -Eq "statically linked|static-pie linked"
 
-          docker run --rm -v "$PWD/dist/tmp-lib:/out" cubesat-cross-image bash -c " \
-            find / -name '*.so*' 2>/dev/null | while read lib; do \
-              if file -L \"\$lib\" 2>/dev/null | grep -q 'aarch64'; then \
-                cp -L \"\$lib\" /out/ 2>/dev/null || true; \
-              fi; \
-            done; \
-            rm -f /out/libc.so* /out/libm.so* /out/libpthread.so* /out/libdl.so* /out/librt.so* /out/libresolv.so* /out/ld-linux-*.so*"
-
-          cp target/aarch64-unknown-linux-gnu/release/cubesat-control dist/cubesat-aarch64/
-          docker run --rm \
-            -v "$PWD/dist/tmp-lib:/tmp-lib" \
-            -v "$PWD/dist/cubesat-aarch64:/artifact" \
-            cubesat-cross-image bash -c " \
-            LD_LIBRARY_PATH=/tmp-lib ldd /artifact/cubesat-control | grep '=> /tmp-lib/' | awk '{print \$3}' | xargs -I {} cp {} /artifact/lib/; \
-            strip --strip-unneeded /artifact/lib/*.so* 2>/dev/null || true"
-
-      - name: Package Artifacts
+      - name: Package Release Archive
         run: |
-          cp config/config.toml dist/cubesat-aarch64/config/
+          pkg_dir="dist/${{ matrix.archive_name }}"
+          mkdir -p "$pkg_dir/config"
+          cp -L result/bin/cubesat-sat-control "$pkg_dir/cubesat-sat-control"
+          chmod +x "$pkg_dir/cubesat-sat-control"
+          cp crates/cubesat-sat-control/config/config.toml "$pkg_dir/config/config.toml"
+          tar -czvf "${{ matrix.archive_name }}.tar.gz" -C dist "${{ matrix.archive_name }}"
 
-          # Create start.sh dynamically
-          cat << 'EOF' > dist/cubesat-aarch64/start.sh
-          #!/usr/bin/env bash
-          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
-          export LD_LIBRARY_PATH="$DIR/lib:$LD_LIBRARY_PATH"
-          exec "$DIR/cubesat-control" "$@"
-          EOF
-          chmod +x dist/cubesat-aarch64/start.sh
-
-          tar -czvf cubesat-aarch64.tar.gz -C dist cubesat-aarch64
-
-      - name: Upload Artifact
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cubesat-aarch64
-          path: cubesat-aarch64.tar.gz
+          name: ${{ matrix.archive_name }}
+          path: ${{ matrix.archive_name }}.tar.gz
+          if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-x86_64, build-aarch64]
+    needs: [check, build]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download x86_64 artifact
+      - name: Download Release Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: cubesat-x86_64
+          pattern: cubesat-sat-control-*
+          merge-multiple: true
 
-      - name: Download aarch64 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: cubesat-aarch64
+      - name: Generate SHA256 Checksums
+        run: |
+          sha256sum cubesat-sat-control-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
 
-      - name: Create Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            cubesat-x86_64.tar.gz
-            cubesat-aarch64.tar.gz
+            cubesat-sat-control-*.tar.gz
+            SHA256SUMS
           generate_release_notes: true
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
