@@ -23,10 +23,10 @@ use imageproc::contours::{BorderType, find_contours};
 use imageproc::drawing::{
     draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_circle_mut, draw_line_segment_mut,
 };
-use imageproc::integral_image::{integral_image, sum_image_pixels};
 use imageproc::rect::Rect;
 use imageproc::region_labelling::{Connectivity, connected_components};
 use nalgebra::{Matrix3, Point2, SMatrix, SVector, Vector3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, watch},
@@ -135,7 +135,7 @@ fn fit_contour_ellipse(
     img_w: u32,
     img_h: u32,
 ) -> Option<FittedEllipse> {
-    if points.len() < 20 {
+    if points.len() < 16 {
         return None;
     }
 
@@ -153,7 +153,7 @@ fn fit_contour_ellipse(
     });
     let scale = (var_sum / point_count).sqrt();
     let max_allowed_radius = f64::from(img_w.min(img_h)) * 0.48;
-    if scale < 5.0 || scale > max_allowed_radius {
+    if scale < 3.5 || scale > max_allowed_radius {
         return None;
     }
 
@@ -210,7 +210,7 @@ fn fit_contour_ellipse(
 
     let semi_major = scale / lambda_min.sqrt();
     let semi_minor = scale / lambda_max.sqrt();
-    if semi_minor < 4.0 || semi_major > max_allowed_radius || (semi_minor / semi_major) < 0.25 {
+    if semi_minor < 3.0 || semi_major > max_allowed_radius || (semi_minor / semi_major) < 0.25 {
         return None;
     }
 
@@ -276,95 +276,399 @@ fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Builds a binary dark-stroke foreground mask using an integral-image local adaptive threshold,
-/// masking out strong red laser pixels so the laser dot cannot perturb ring contours.
-fn build_dark_stroke_mask(
-    rgb: &RgbImage,
-    gray: &GrayImage,
-    timings: &mut CvStageTimingsMs,
-) -> GrayImage {
-    let t_clean = Instant::now();
-    let (width, height) = rgb.dimensions();
-    let mut cleaned_gray = GrayImage::new(width, height);
+#[inline]
+const fn is_laser_red(red: u8, green: u8, blue: u8) -> bool {
+    red >= 180 && red.saturating_sub(green) >= 80 && red.saturating_sub(blue) >= 80
+}
 
-    for py in 0..height {
-        for px in 0..width {
-            let [red, green, blue] = rgb.get_pixel(px, py).0;
-            let is_laser_red =
-                red >= 180 && red.saturating_sub(green) >= 80 && red.saturating_sub(blue) >= 80;
-            let lum = if is_laser_red {
-                255_u8
-            } else {
-                gray.get_pixel(px, py).0[0]
-            };
-            cleaned_gray.put_pixel(px, py, Luma([lum]));
+#[inline]
+const fn bt601_luma(red: u8, green: u8, blue: u8) -> u8 {
+    ((77 * (red as u32) + 150 * (green as u32) + 29 * (blue as u32) + 128) >> 8) as u8
+}
+
+#[derive(Debug, Clone)]
+struct RedLaserScan {
+    coords: Vec<(u32, u32)>,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl RedLaserScan {
+    const fn empty() -> Self {
+        Self {
+            coords: Vec::new(),
+            min_x: u32::MAX,
+            min_y: u32::MAX,
+            max_x: 0,
+            max_y: 0,
         }
     }
-    timings.clean_gray = elapsed_ms(t_clean);
 
-    let t_int = Instant::now();
-    let integral = integral_image::<_, u64>(&cleaned_gray);
-    timings.integral = elapsed_ms(t_int);
+    #[inline]
+    fn push(&mut self, px: u32, py: u32) {
+        self.coords.push((px, py));
+        self.min_x = self.min_x.min(px);
+        self.min_y = self.min_y.min(py);
+        self.max_x = self.max_x.max(px);
+        self.max_y = self.max_y.max(py);
+    }
 
-    let t_thr = Instant::now();
-    let radius = (width.min(height) / 28).max(10);
-    let contrast_margin = 20_u64;
-    let mut mask = GrayImage::new(width, height);
-    let max_x = width.saturating_sub(1);
-    let max_y = height.saturating_sub(1);
+    fn merge(mut self, mut other: Self) -> Self {
+        if other.coords.is_empty() {
+            return self;
+        }
+        if self.coords.is_empty() {
+            return other;
+        }
+        self.coords.append(&mut other.coords);
+        self.min_x = self.min_x.min(other.min_x);
+        self.min_y = self.min_y.min(other.min_y);
+        self.max_x = self.max_x.max(other.max_x);
+        self.max_y = self.max_y.max(other.max_y);
+        self
+    }
+}
 
-    for py in 0..height {
-        let top = py.saturating_sub(radius);
-        let bottom = (py + radius).min(max_y);
-        for px in 0..width {
-            let left = px.saturating_sub(radius);
-            let right = (px + radius).min(max_x);
-            let count = u64::from((bottom - top + 1) * (right - left + 1));
-            let sum = sum_image_pixels(&integral, left, top, right, bottom)[0];
-            let px_val = u64::from(cleaned_gray.get_pixel(px, py).0[0]);
+struct PreprocessedFrame {
+    gray_full: GrayImage,
+    cleaned_half: Option<GrayImage>,
+    red_scan: RedLaserScan,
+}
 
-            if (px_val + contrast_margin) * count < sum {
-                mask.put_pixel(px, py, Luma([255_u8]));
+/// Fused single-pass parallel RGB preprocessor:
+/// - Converts RGB to full-resolution BT.601 grayscale (`gray_full`) for crisp QR fiducial crops
+/// - Detects red laser pixels (`red_scan`) in the same memory sweep
+/// - Simultaneously builds a `2x2` box-averaged, red-masked half-scale image (`cleaned_half`)
+///   for L2-cache-resident bullseye contour detection on frames `>= 960x540`
+#[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+fn preprocess_rgb_frame(rgb: &RgbImage, timings: &mut CvStageTimingsMs) -> PreprocessedFrame {
+    let t_start = Instant::now();
+    let (width, height) = rgb.dimensions();
+    let wu = width as usize;
+    let hu = height as usize;
+    if wu == 0 || hu == 0 {
+        return PreprocessedFrame {
+            gray_full: GrayImage::new(0, 0),
+            cleaned_half: None,
+            red_scan: RedLaserScan::empty(),
+        };
+    }
+
+    let rgb_raw = rgb.as_raw();
+    let mut gray_raw = vec![0_u8; wu * hu];
+    let use_half = width >= 960 && height >= 540 && width >= 2 && height >= 2;
+
+    let (cleaned_half, mut red_scan) = if use_half {
+        let hw = wu / 2;
+        let hh = hu / 2;
+        let even_h = hh * 2;
+        let even_w = hw * 2;
+        let mut half_raw = vec![0_u8; hw * hh];
+
+        let scan = gray_raw[..even_h * wu]
+            .par_chunks_exact_mut(2 * wu)
+            .zip(half_raw.par_chunks_exact_mut(hw))
+            .zip(rgb_raw[..even_h * wu * 3].par_chunks_exact(2 * wu * 3))
+            .enumerate()
+            .fold(
+                RedLaserScan::empty,
+                |mut acc, (hy, ((gray_pair, half_row), rgb_pair))| {
+                    let (g_row0, g_row1) = gray_pair.split_at_mut(wu);
+                    let (r_row0, r_row1) = rgb_pair.split_at(wu * 3);
+                    let y0 = (2 * hy) as u32;
+                    let y1 = y0 + 1;
+
+                    for (hx, half_out) in half_row.iter_mut().enumerate() {
+                        let x0 = 2 * hx;
+                        let x1 = x0 + 1;
+                        let off0 = x0 * 3;
+                        let off1 = x1 * 3;
+
+                        let (r00, g00, bl00) = (r_row0[off0], r_row0[off0 + 1], r_row0[off0 + 2]);
+                        let (r10, g10, bl10) = (r_row0[off1], r_row0[off1 + 1], r_row0[off1 + 2]);
+                        let (r01, g01, bl01) = (r_row1[off0], r_row1[off0 + 1], r_row1[off0 + 2]);
+                        let (r11, g11, bl11) = (r_row1[off1], r_row1[off1 + 1], r_row1[off1 + 2]);
+
+                        let lum00 = bt601_luma(r00, g00, bl00);
+                        let lum10 = bt601_luma(r10, g10, bl10);
+                        let lum01 = bt601_luma(r01, g01, bl01);
+                        let lum11 = bt601_luma(r11, g11, bl11);
+
+                        g_row0[x0] = lum00;
+                        g_row0[x1] = lum10;
+                        g_row1[x0] = lum01;
+                        g_row1[x1] = lum11;
+
+                        let c00 = if is_laser_red(r00, g00, bl00) {
+                            acc.push(x0 as u32, y0);
+                            255_u16
+                        } else {
+                            u16::from(lum00)
+                        };
+                        let c10 = if is_laser_red(r10, g10, bl10) {
+                            acc.push(x1 as u32, y0);
+                            255_u16
+                        } else {
+                            u16::from(lum10)
+                        };
+                        let c01 = if is_laser_red(r01, g01, bl01) {
+                            acc.push(x0 as u32, y1);
+                            255_u16
+                        } else {
+                            u16::from(lum01)
+                        };
+                        let c11 = if is_laser_red(r11, g11, bl11) {
+                            acc.push(x1 as u32, y1);
+                            255_u16
+                        } else {
+                            u16::from(lum11)
+                        };
+
+                        *half_out = ((c00 + c10 + c01 + c11 + 2) >> 2) as u8;
+                    }
+
+                    if even_w < wu {
+                        let last_x = even_w;
+                        let base = last_x * 3;
+                        let (ra, ga, ba) = (r_row0[base], r_row0[base + 1], r_row0[base + 2]);
+                        g_row0[last_x] = bt601_luma(ra, ga, ba);
+                        if is_laser_red(ra, ga, ba) {
+                            acc.push(last_x as u32, y0);
+                        }
+                        let (rb, gb, bb) = (r_row1[base], r_row1[base + 1], r_row1[base + 2]);
+                        g_row1[last_x] = bt601_luma(rb, gb, bb);
+                        if is_laser_red(rb, gb, bb) {
+                            acc.push(last_x as u32, y1);
+                        }
+                    }
+
+                    acc
+                },
+            )
+            .reduce(RedLaserScan::empty, RedLaserScan::merge);
+
+        let half_img = GrayImage::from_raw(hw as u32, hh as u32, half_raw).unwrap_or_default();
+        (Some(half_img), scan)
+    } else {
+        let scan = gray_raw
+            .par_chunks_exact_mut(wu)
+            .zip(rgb_raw.par_chunks_exact(wu * 3))
+            .enumerate()
+            .fold(RedLaserScan::empty, |mut acc, (py, (g_row, r_row))| {
+                let y_u32 = py as u32;
+                let (rgb_triples, _) = r_row.as_chunks::<3>();
+                for (px, (dst, &[r, g, b])) in g_row.iter_mut().zip(rgb_triples).enumerate() {
+                    *dst = bt601_luma(r, g, b);
+                    if is_laser_red(r, g, b) {
+                        acc.push(px as u32, y_u32);
+                    }
+                }
+                acc
+            })
+            .reduce(RedLaserScan::empty, RedLaserScan::merge);
+
+        (None, scan)
+    };
+
+    // Handle trailing row on odd-height HD frames if `use_half` was taken
+    if use_half && !hu.is_multiple_of(2) {
+        let last_y = hu - 1;
+        let g_row = &mut gray_raw[last_y * wu..(last_y + 1) * wu];
+        let r_row = &rgb_raw[last_y * wu * 3..(last_y + 1) * wu * 3];
+        let (rgb_triples, _) = r_row.as_chunks::<3>();
+        for (px, (dst, &[r, g, b])) in g_row.iter_mut().zip(rgb_triples).enumerate() {
+            *dst = bt601_luma(r, g, b);
+            if is_laser_red(r, g, b) {
+                red_scan.push(px as u32, last_y as u32);
             }
         }
     }
-    timings.adaptive_thresh = elapsed_ms(t_thr);
 
-    mask
+    timings.grayscale = elapsed_ms(t_start);
+
+    PreprocessedFrame {
+        gray_full: GrayImage::from_raw(width, height, gray_raw).unwrap_or_default(),
+        cleaned_half,
+        red_scan,
+    }
 }
 
-/// Primary target detector: finds concentric planar-distorted bullseye rings and returns their
-/// shared center alongside the matched `FittedEllipse` ring contours.
-fn detect_bullseye_concentric_timed(
-    rgb: &RgbImage,
-    gray: &GrayImage,
-    timings: &mut CvStageTimingsMs,
+/// Builds a full-resolution red-masked grayscale image from `gray_full` and `red_coords`
+/// (only invoked for `< 960x540` frames or when half-scale bullseye detection falls back).
+fn build_full_res_cleaned_gray(
+    gray_full: &GrayImage,
+    red_coords: &[(u32, u32)],
+    clean_gray_ms: &mut f64,
+) -> GrayImage {
+    let t_clean = Instant::now();
+    let mut cleaned = gray_full.clone();
+    for &(rx, ry) in red_coords {
+        cleaned.put_pixel(rx, ry, Luma([255_u8]));
+    }
+    *clean_gray_ms += elapsed_ms(t_clean);
+    cleaned
+}
+
+/// Builds a binary dark-stroke foreground mask using a flat `u32` integral image and parallel
+/// row-slice local adaptive thresholding (zero `u64` L2-thrashing or `get_pixel` bounds checks).
+#[allow(clippy::indexing_slicing)]
+fn build_dark_stroke_mask_u32(
+    cleaned_gray: &GrayImage,
+    integral_ms: &mut f64,
+    adaptive_thresh_ms: &mut f64,
+) -> GrayImage {
+    let (width, height) = cleaned_gray.dimensions();
+    let wu = width as usize;
+    let hu = height as usize;
+    if wu == 0 || hu == 0 {
+        return GrayImage::new(0, 0);
+    }
+
+    let t_int = Instant::now();
+    let gray_bytes = cleaned_gray.as_raw();
+    let stride = wu + 1;
+    let mut integral = vec![0_u32; stride * (hu + 1)];
+
+    for py in 0..hu {
+        let (head, tail) = integral.split_at_mut((py + 1) * stride);
+        let prev_row = &head[py * stride..(py + 1) * stride];
+        let curr_row = &mut tail[..stride];
+        let src_row = &gray_bytes[py * wu..(py + 1) * wu];
+        let mut row_sum = 0_u32;
+        for px in 0..wu {
+            row_sum = row_sum.wrapping_add(u32::from(src_row[px]));
+            curr_row[px + 1] = prev_row[px + 1].wrapping_add(row_sum);
+        }
+    }
+    *integral_ms += elapsed_ms(t_int);
+
+    let t_thr = Instant::now();
+    let radius = ((width.min(height) / 28).max(6)) as usize;
+    let contrast_margin = 20_u32;
+    let mut mask_raw = vec![0_u8; wu * hu];
+
+    mask_raw
+        .par_chunks_exact_mut(wu)
+        .enumerate()
+        .for_each(|(py, dst_row)| {
+            let top = py.saturating_sub(radius);
+            let bottom = (py + radius).min(hu - 1);
+            let h_span = (bottom - top + 1) as u32;
+            let row_top = &integral[top * stride..(top + 1) * stride];
+            let row_bot = &integral[(bottom + 1) * stride..(bottom + 2) * stride];
+            let src_row = &gray_bytes[py * wu..(py + 1) * wu];
+
+            if wu > 2 * radius + 2 {
+                let left_end = radius;
+                let right_start = wu - radius;
+
+                for px in 0..left_end {
+                    let r1 = px + radius + 1;
+                    let count = h_span * (r1 as u32);
+                    let sum = row_bot[r1]
+                        .wrapping_add(row_top[0])
+                        .wrapping_sub(row_bot[0])
+                        .wrapping_sub(row_top[r1]);
+                    if (u32::from(src_row[px]) + contrast_margin) * count < sum {
+                        dst_row[px] = 255_u8;
+                    }
+                }
+
+                let full_w = (2 * radius + 1) as u32;
+                let interior_count = h_span * full_w;
+                for px in left_end..right_start {
+                    let left = px - radius;
+                    let r1 = px + radius + 1;
+                    let sum = row_bot[r1]
+                        .wrapping_add(row_top[left])
+                        .wrapping_sub(row_bot[left])
+                        .wrapping_sub(row_top[r1]);
+                    if (u32::from(src_row[px]) + contrast_margin) * interior_count < sum {
+                        dst_row[px] = 255_u8;
+                    }
+                }
+
+                for px in right_start..wu {
+                    let left = px - radius;
+                    let count = h_span * ((wu - left) as u32);
+                    let sum = row_bot[wu]
+                        .wrapping_add(row_top[left])
+                        .wrapping_sub(row_bot[left])
+                        .wrapping_sub(row_top[wu]);
+                    if (u32::from(src_row[px]) + contrast_margin) * count < sum {
+                        dst_row[px] = 255_u8;
+                    }
+                }
+            } else {
+                for px in 0..wu {
+                    let left = px.saturating_sub(radius);
+                    let r1 = (px + radius).min(wu - 1) + 1;
+                    let count = h_span * ((r1 - left) as u32);
+                    let sum = row_bot[r1]
+                        .wrapping_add(row_top[left])
+                        .wrapping_sub(row_bot[left])
+                        .wrapping_sub(row_top[r1]);
+                    if (u32::from(src_row[px]) + contrast_margin) * count < sum {
+                        dst_row[px] = 255_u8;
+                    }
+                }
+            }
+        });
+    *adaptive_thresh_ms += elapsed_ms(t_thr);
+
+    GrayImage::from_raw(width, height, mask_raw).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct BullseyeBranchTimings {
+    clean_gray: f64,
+    integral: f64,
+    adaptive_thresh: f64,
+    contours: f64,
+    fit_ellipses: f64,
+    cluster: f64,
+    laser_cc: f64,
+}
+
+/// Extracts and clusters concentric ellipses from a single-scale `cleaned_gray` image, scaling
+/// detected ellipses into full-frame pixel coordinates (`coord_scale = 2.0, coord_bias = 0.5` for half-scale).
+fn detect_bullseye_at_scale(
+    cleaned_gray: &GrayImage,
+    coord_scale: f64,
+    coord_bias: f64,
+    bt: &mut BullseyeBranchTimings,
 ) -> Option<(Point2<f32>, Vec<FittedEllipse>)> {
-    let (w, h) = rgb.dimensions();
+    let (w, h) = cleaned_gray.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
 
-    let mask = build_dark_stroke_mask(rgb, gray, timings);
+    let mask = build_dark_stroke_mask_u32(cleaned_gray, &mut bt.integral, &mut bt.adaptive_thresh);
 
     let t_contours = Instant::now();
     let contours = find_contours::<i32>(&mask);
-    timings.contours = elapsed_ms(t_contours);
+    bt.contours += elapsed_ms(t_contours);
 
     let t_fit = Instant::now();
     let mut ellipses: Vec<FittedEllipse> = Vec::new();
     for contour in &contours {
         if matches!(contour.border_type, BorderType::Outer | BorderType::Hole)
-            && let Some(el) = fit_contour_ellipse(&contour.points, w, h)
+            && let Some(mut el) = fit_contour_ellipse(&contour.points, w, h)
         {
+            el.center_x = el.center_x.mul_add(coord_scale, coord_bias);
+            el.center_y = el.center_y.mul_add(coord_scale, coord_bias);
+            el.semi_major *= coord_scale;
+            el.semi_minor *= coord_scale;
             ellipses.push(el);
         }
     }
-    timings.fit_ellipses = elapsed_ms(t_fit);
+    bt.fit_ellipses += elapsed_ms(t_fit);
 
     let t_cluster = Instant::now();
     if ellipses.len() < 2 {
-        timings.cluster = elapsed_ms(t_cluster);
+        bt.cluster += elapsed_ms(t_cluster);
         return None;
     }
 
@@ -420,9 +724,86 @@ fn detect_bullseye_concentric_timed(
             best_cluster = Some((score, center, members));
         }
     }
-    timings.cluster = elapsed_ms(t_cluster);
+    bt.cluster += elapsed_ms(t_cluster);
 
     best_cluster.map(|(_, pt, rings)| (pt, rings))
+}
+
+/// Primary target detector: tries L2-resident half-scale (`640x360`) contour detection first on HD
+/// frames and transparently falls back to full resolution if `< 2` concentric rings are found.
+fn detect_bullseye_concentric_from_prep(
+    prep: &PreprocessedFrame,
+    bt: &mut BullseyeBranchTimings,
+) -> Option<(Point2<f32>, Vec<FittedEllipse>)> {
+    if let Some(ref half) = prep.cleaned_half
+        && let Some(found) = detect_bullseye_at_scale(half, 2.0, 0.5, bt)
+    {
+        return Some(found);
+    }
+
+    let cleaned_full =
+        build_full_res_cleaned_gray(&prep.gray_full, &prep.red_scan.coords, &mut bt.clean_gray);
+    detect_bullseye_at_scale(&cleaned_full, 1.0, 0.0, bt)
+}
+
+/// Fast integer pixel-centered `2x` bilinear grayscale upscaler (`(9, 3, 3, 1) >> 4`),
+/// matching `FilterType::Triangle` isotropically without floating-point resampling overhead.
+#[allow(clippy::indexing_slicing)]
+fn upscale_gray_2x_bilinear(src: &GrayImage) -> GrayImage {
+    let (w, h) = src.dimensions();
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 {
+        return GrayImage::new(0, 0);
+    }
+    let dw = wu * 2;
+    let dh = hu * 2;
+    let src_raw = src.as_raw();
+    let mut dst_raw = vec![0_u8; dw * dh];
+
+    let fill_row_pair = |py: usize, out_pair: &mut [u8]| {
+        let ym = py.saturating_sub(1);
+        let yp = (py + 1).min(hu - 1);
+        let r_prev = &src_raw[ym * wu..(ym + 1) * wu];
+        let r_curr = &src_raw[py * wu..(py + 1) * wu];
+        let r_next = &src_raw[yp * wu..(yp + 1) * wu];
+        let (out_top, out_bot) = out_pair.split_at_mut(dw);
+
+        for px in 0..wu {
+            let xm = px.saturating_sub(1);
+            let xp = (px + 1).min(wu - 1);
+
+            let c_m = u16::from(r_curr[xm]);
+            let c_0 = u16::from(r_curr[px]);
+            let c_p = u16::from(r_curr[xp]);
+
+            let t_m = 3 * c_m + u16::from(r_prev[xm]);
+            let t_0 = 3 * c_0 + u16::from(r_prev[px]);
+            let t_p = 3 * c_p + u16::from(r_prev[xp]);
+
+            let b_m = 3 * c_m + u16::from(r_next[xm]);
+            let b_0 = 3 * c_0 + u16::from(r_next[px]);
+            let b_p = 3 * c_p + u16::from(r_next[xp]);
+
+            out_top[2 * px] = ((3 * t_0 + t_m + 8) >> 4) as u8;
+            out_top[2 * px + 1] = ((3 * t_0 + t_p + 8) >> 4) as u8;
+            out_bot[2 * px] = ((3 * b_0 + b_m + 8) >> 4) as u8;
+            out_bot[2 * px + 1] = ((3 * b_0 + b_p + 8) >> 4) as u8;
+        }
+    };
+
+    if wu * hu >= 160_000 {
+        dst_raw
+            .par_chunks_exact_mut(2 * dw)
+            .enumerate()
+            .for_each(|(py, out_pair)| fill_row_pair(py, out_pair));
+    } else {
+        for (py, out_pair) in dst_raw.chunks_exact_mut(2 * dw).enumerate() {
+            fill_row_pair(py, out_pair);
+        }
+    }
+
+    GrayImage::from_raw((dw as u32).max(1), (dh as u32).max(1), dst_raw).unwrap_or_default()
 }
 
 /// Computes the exact 3x3 planar homography mapping the QR unit square
@@ -475,6 +856,24 @@ pub struct QrFiducialDetection {
     pub payload: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrackedQrBox {
+    center: Point2<f32>,
+    size_px: f32,
+}
+
+impl TrackedQrBox {
+    fn from_detection(qr: &QrFiducialDetection) -> Self {
+        let [c0, c1, _, c3] = qr.corners;
+        let top_w = (c1.0 - c0.0).hypot(c1.1 - c0.1);
+        let left_h = (c3.0 - c0.0).hypot(c3.1 - c0.1);
+        Self {
+            center: qr.qr_center,
+            size_px: top_w.max(left_h).max(16.0),
+        }
+    }
+}
+
 fn detect_qr_with_transform(
     img: GrayImage,
     offset_x: f64,
@@ -522,63 +921,114 @@ fn detect_qr_with_transform(
     })
 }
 
-/// Detects the top-right fiducial QR code and solves its 2D planar wall homography.
-///
-/// When `bullseye_hint` is available, searches a compact upper-right ROI first (`1x` then `2x`)
-/// for `< 2 ms` per-frame detection before falling back to full-frame search.
-fn detect_qr_fiducial_timed(
+/// Scale-aware QR crop detector: when expected QR pixel width `< 95 px`, runs `2x` integer
+/// bilinear upscale **first** — both skipping doomed `1x` scans at 2m range and giving `0.5 px`
+/// corner precision (vs `1.0 px` integer quantization in `rqrr::Grid::bounds`) for planar homography.
+fn detect_qr_in_crop_scale_aware(
+    gray: &GrayImage,
+    x0: u32,
+    y0: u32,
+    crop_w: u32,
+    crop_h: u32,
+    est_qr_size_px: f32,
+) -> (Option<QrFiducialDetection>, f64, f64) {
+    if crop_w < 24 || crop_h < 24 {
+        return (None, 0.0, 0.0);
+    }
+
+    let ox = f64::from(x0);
+    let oy = f64::from(y0);
+    let sub = image::imageops::crop_imm(gray, x0, y0, crop_w, crop_h).to_image();
+
+    if est_qr_size_px >= 95.0 {
+        let t1 = Instant::now();
+        let found_1x = detect_qr_with_transform(sub.clone(), ox, oy, 1.0);
+        let ms_1x = elapsed_ms(t1);
+        if found_1x.is_some() {
+            return (found_1x, ms_1x, 0.0);
+        }
+
+        let t2 = Instant::now();
+        let upscaled = upscale_gray_2x_bilinear(&sub);
+        let found_2x = detect_qr_with_transform(upscaled, ox - 0.25, oy - 0.25, 0.5);
+        let ms_2x = elapsed_ms(t2);
+        (found_2x, ms_1x, ms_2x)
+    } else {
+        let t2 = Instant::now();
+        let upscaled = upscale_gray_2x_bilinear(&sub);
+        let found_2x = detect_qr_with_transform(upscaled, ox - 0.25, oy - 0.25, 0.5);
+        let ms_2x = elapsed_ms(t2);
+        if found_2x.is_some() {
+            return (found_2x, 0.0, ms_2x);
+        }
+
+        let t1 = Instant::now();
+        let found_1x = detect_qr_with_transform(sub, ox, oy, 1.0);
+        let ms_1x = elapsed_ms(t1);
+        (found_1x, ms_1x, ms_2x)
+    }
+}
+
+/// Searches a compact tracking window centered on the previous frame's QR code concurrently
+/// with bullseye contour extraction.
+fn detect_qr_tracked_roi(
+    gray: &GrayImage,
+    tracked: TrackedQrBox,
+) -> (Option<QrFiducialDetection>, f64, f64) {
+    let (w, h) = gray.dimensions();
+    let half_span = (tracked.size_px * 1.85).clamp(85.0, 190.0);
+    let x0 = (tracked.center.x - half_span).floor().max(0.0) as u32;
+    let y0 = (tracked.center.y - half_span).floor().max(0.0) as u32;
+    let x1 = ((tracked.center.x + half_span).ceil().max(0.0) as u32).min(w);
+    let y1 = ((tracked.center.y + half_span).ceil().max(0.0) as u32).min(h);
+    let crop_w = x1.saturating_sub(x0);
+    let crop_h = y1.saturating_sub(y0);
+
+    detect_qr_in_crop_scale_aware(gray, x0, y0, crop_w, crop_h, tracked.size_px)
+}
+
+/// Fallback QR fiducial search when no prior tracked QR box was available (or after a large slew):
+/// tries a tight upper-right ROI relative to `bullseye_hint`, then full-frame `1x` (and throttled `2x`).
+fn detect_qr_fallback_timed(
     gray: &GrayImage,
     bullseye_hint: Option<(Point2<f32>, f64)>,
+    blind_miss_streak: u32,
     timings: &mut CvStageTimingsMs,
 ) -> Option<QrFiducialDetection> {
     let (w, h) = gray.dimensions();
 
     if let Some((hint, outer_radius)) = bullseye_hint {
-        let span = ((outer_radius * 3.0).round() as u32).clamp(180, 420);
-        let cx = (hint.x.round() as i64).clamp(0, i64::from(w));
-        let cy = (hint.y.round() as i64).clamp(0, i64::from(h));
-        let x0 = (cx - i64::from(span / 4)).clamp(0, i64::from(w)) as u32;
-        let y0 = (cy - i64::from(span)).clamp(0, i64::from(h)) as u32;
-        let crop_w = (span + span / 4).min(w.saturating_sub(x0));
-        let crop_h = (span + span / 4).min(h.saturating_sub(y0));
+        let r = outer_radius.clamp(40.0, 260.0);
+        let x0 = (f64::from(hint.x) - 0.20 * r).floor().max(0.0) as u32;
+        let y0 = (f64::from(hint.y) - 2.45 * r).floor().max(0.0) as u32;
+        let x1 = ((f64::from(hint.x) + 2.45 * r).ceil().max(0.0) as u32).min(w);
+        let y1 = ((f64::from(hint.y) + 0.20 * r).ceil().max(0.0) as u32).min(h);
+        let crop_w = x1.saturating_sub(x0);
+        let crop_h = y1.saturating_sub(y0);
+        let est_qr_size = (r * 0.55) as f32;
 
-        if crop_w >= 32 && crop_h >= 32 {
-            let t_roi1 = Instant::now();
-            let sub = image::imageops::crop_imm(gray, x0, y0, crop_w, crop_h).to_image();
-            let found_1x = detect_qr_with_transform(sub.clone(), f64::from(x0), f64::from(y0), 1.0);
-            timings.qr_roi_1x = elapsed_ms(t_roi1);
-            if found_1x.is_some() {
-                return found_1x;
-            }
-
-            let t_roi2 = Instant::now();
-            let upscaled = image::imageops::resize(
-                &sub,
-                crop_w * 2,
-                crop_h * 2,
-                image::imageops::FilterType::Triangle,
-            );
-            let found_2x = detect_qr_with_transform(upscaled, f64::from(x0), f64::from(y0), 0.5);
-            timings.qr_roi_2x = elapsed_ms(t_roi2);
-            if found_2x.is_some() {
-                return found_2x;
-            }
+        let (found_roi, ms_1x, ms_2x) =
+            detect_qr_in_crop_scale_aware(gray, x0, y0, crop_w, crop_h, est_qr_size);
+        timings.qr_roi_1x += ms_1x;
+        timings.qr_roi_2x += ms_2x;
+        if found_roi.is_some() {
+            return found_roi;
         }
     }
 
     let t_full1 = Instant::now();
     let found_full1 = detect_qr_with_transform(gray.clone(), 0.0, 0.0, 1.0);
-    timings.qr_full_1x = elapsed_ms(t_full1);
+    timings.qr_full_1x += elapsed_ms(t_full1);
     if found_full1.is_some() {
         return found_full1;
     }
 
-    if bullseye_hint.is_none() && w <= 1600 && h <= 1200 {
+    let allow_blind_2x = blind_miss_streak == 0 || blind_miss_streak.is_multiple_of(15);
+    if bullseye_hint.is_none() && allow_blind_2x && w <= 1600 && h <= 1200 {
         let t_full2 = Instant::now();
-        let upscaled =
-            image::imageops::resize(gray, w * 2, h * 2, image::imageops::FilterType::Triangle);
-        let found_full2 = detect_qr_with_transform(upscaled, 0.0, 0.0, 0.5);
-        timings.qr_full_2x = elapsed_ms(t_full2);
+        let upscaled = upscale_gray_2x_bilinear(gray);
+        let found_full2 = detect_qr_with_transform(upscaled, -0.25, -0.25, 0.5);
+        timings.qr_full_2x += elapsed_ms(t_full2);
         if found_full2.is_some() {
             return found_full2;
         }
@@ -587,10 +1037,13 @@ fn detect_qr_fiducial_timed(
     None
 }
 
-/// Combined target detection state holding online-refined QR-to-bullseye local offset.
+/// Combined target detection state holding online-refined QR-to-bullseye local offset
+/// and temporal QR ROI tracking state.
 pub struct TargetDetector {
     qr_local_bullseye: (f64, f64),
     has_calibrated_offset: bool,
+    last_qr_box: Option<TrackedQrBox>,
+    blind_miss_streak: u32,
 }
 
 impl Default for TargetDetector {
@@ -621,6 +1074,8 @@ impl TargetDetector {
         Self {
             qr_local_bullseye: DEFAULT_QR_LOCAL_BULLSEYE,
             has_calibrated_offset: false,
+            last_qr_box: None,
+            blind_miss_streak: 0,
         }
     }
 
@@ -630,26 +1085,73 @@ impl TargetDetector {
         self.detect_timed(rgb, &mut dummy)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn detect_timed(
         &mut self,
         rgb: &RgbImage,
         timings: &mut CvStageTimingsMs,
     ) -> TargetDetectionResult {
+        self.detect_frame_timed(rgb, timings).0
+    }
+
+    /// Runs the complete single-frame CV pipeline (bullseye, QR fiducial confirmation/backup, and
+    /// red laser spot centroid) sharing a single fused parallel RGB pass and concurrent `rayon::join`
+    /// branches across CPU cores.
+    #[allow(clippy::too_many_lines)]
+    pub fn detect_frame_timed(
+        &mut self,
+        rgb: &RgbImage,
+        timings: &mut CvStageTimingsMs,
+    ) -> (TargetDetectionResult, Option<Point2<f32>>) {
         let (w, h) = rgb.dimensions();
+        let prep = preprocess_rgb_frame(rgb, timings);
+        let tracked_hint = self.last_qr_box;
 
-        let t_gray = Instant::now();
-        let gray: GrayImage = image::imageops::grayscale(rgb);
-        timings.grayscale = elapsed_ms(t_gray);
+        let ((bullseye_match, laser_pt, bt), (tracked_qr_opt, roi1_ms, roi2_ms)) = rayon::join(
+            || {
+                let mut branch_t = BullseyeBranchTimings::default();
+                let bullseye = detect_bullseye_concentric_from_prep(&prep, &mut branch_t);
+                let laser = laser_centroid_from_scan(&prep.red_scan, &mut branch_t.laser_cc);
+                (bullseye, laser, branch_t)
+            },
+            || {
+                tracked_hint.map_or((None, 0.0, 0.0), |tracked| {
+                    detect_qr_tracked_roi(&prep.gray_full, tracked)
+                })
+            },
+        );
 
-        let bullseye_match = detect_bullseye_concentric_timed(rgb, &gray, timings);
+        timings.clean_gray = bt.clean_gray;
+        timings.integral = bt.integral;
+        timings.adaptive_thresh = bt.adaptive_thresh;
+        timings.contours = bt.contours;
+        timings.fit_ellipses = bt.fit_ellipses;
+        timings.cluster = bt.cluster;
+        timings.laser_cc = bt.laser_cc;
+        timings.qr_roi_1x = roi1_ms;
+        timings.qr_roi_2x = roi2_ms;
 
-        let qr_hint = bullseye_match.as_ref().map(|(center, rings)| {
-            let max_r = rings.iter().map(|r| r.semi_major).fold(60.0_f64, f64::max);
-            (*center, max_r)
-        });
+        let qr_opt = if tracked_qr_opt.is_some() {
+            tracked_qr_opt
+        } else {
+            let qr_hint = bullseye_match.as_ref().map(|(center, rings)| {
+                let max_r = rings.iter().map(|r| r.semi_major).fold(60.0_f64, f64::max);
+                (*center, max_r)
+            });
+            detect_qr_fallback_timed(&prep.gray_full, qr_hint, self.blind_miss_streak, timings)
+        };
 
-        let qr_opt = detect_qr_fiducial_timed(&gray, qr_hint, timings);
+        if let Some(ref qr) = qr_opt {
+            self.last_qr_box = Some(TrackedQrBox::from_detection(qr));
+            self.blind_miss_streak = 0;
+        } else {
+            self.last_qr_box = None;
+            if bullseye_match.is_none() {
+                self.blind_miss_streak = self.blind_miss_streak.saturating_add(1);
+            } else {
+                self.blind_miss_streak = 0;
+            }
+        }
+
         let t_fusion = Instant::now();
         if let Some(ref qr) = qr_opt
             && let Some(ref text) = qr.payload
@@ -748,52 +1250,21 @@ impl TargetDetector {
             },
         };
         timings.qr_fusion = elapsed_ms(t_fusion);
-        result
+        (result, laser_pt)
     }
 }
 
-#[must_use]
-pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
-    let mut dummy = CvStageTimingsMs::default();
-    detect_laser_spot_timed(rgb, &mut dummy)
-}
-
-#[allow(clippy::many_single_char_names)]
-fn detect_laser_spot_timed(rgb: &RgbImage, timings: &mut CvStageTimingsMs) -> Option<Point2<f32>> {
-    let t_scan = Instant::now();
-    let (w, h) = rgb.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let mut red_coords: Vec<(u32, u32)> = Vec::new();
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0_u32;
-    let mut max_y = 0_u32;
-
-    for (x, y, px) in rgb.enumerate_pixels() {
-        let [r, g, b] = px.0;
-        if r >= 180 && r.saturating_sub(g) >= 80 && r.saturating_sub(b) >= 80 {
-            red_coords.push((x, y));
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-    }
-    timings.laser_scan = elapsed_ms(t_scan);
-
-    if red_coords.len() < 2 {
+fn laser_centroid_from_scan(scan: &RedLaserScan, laser_cc_ms: &mut f64) -> Option<Point2<f32>> {
+    if scan.coords.len() < 2 {
         return None;
     }
 
     let t_cc = Instant::now();
-    let roi_w = max_x - min_x + 1;
-    let roi_h = max_y - min_y + 1;
+    let roi_w = scan.max_x - scan.min_x + 1;
+    let roi_h = scan.max_y - scan.min_y + 1;
     let mut mask = GrayImage::new(roi_w, roi_h);
-    for (rx, ry) in red_coords {
-        mask.put_pixel(rx - min_x, ry - min_y, Luma([255_u8]));
+    for &(rx, ry) in &scan.coords {
+        mask.put_pixel(rx - scan.min_x, ry - scan.min_y, Luma([255_u8]));
     }
 
     let labels = connected_components(&mask, Connectivity::Eight, Luma([0_u8]));
@@ -805,8 +1276,8 @@ fn detect_laser_spot_timed(rgb: &RgbImage, timings: &mut CvStageTimingsMs) -> Op
             continue;
         }
         let entry = sums.entry(id).or_insert((0.0, 0.0, 0));
-        entry.0 += f64::from(lx + min_x);
-        entry.1 += f64::from(ly + min_y);
+        entry.0 += f64::from(lx + scan.min_x);
+        entry.1 += f64::from(ly + scan.min_y);
         entry.2 += 1;
     }
 
@@ -818,8 +1289,27 @@ fn detect_laser_spot_timed(rgb: &RgbImage, timings: &mut CvStageTimingsMs) -> Op
             let c = count as f32;
             Point2::new((sx as f32) / c, (sy as f32) / c)
         });
-    timings.laser_cc = elapsed_ms(t_cc);
+    *laser_cc_ms += elapsed_ms(t_cc);
     res
+}
+
+#[must_use]
+pub fn detect_laser_spot(rgb: &RgbImage) -> Option<Point2<f32>> {
+    let (width, height) = rgb.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let mut scan = RedLaserScan::empty();
+    for (px_x, px_y, px) in rgb.enumerate_pixels() {
+        let [red, green, blue] = px.0;
+        if is_laser_red(red, green, blue) {
+            scan.push(px_x, px_y);
+        }
+    }
+
+    let mut cc_ms = 0.0;
+    laser_centroid_from_scan(&scan, &mut cc_ms)
 }
 
 fn draw_thick_segment(img: &mut RgbImage, start: (f32, f32), end: (f32, f32), color: Rgb<u8>) {
@@ -1328,8 +1818,8 @@ pub fn spawn_cv_pipeline(
                     let t_worker = Instant::now();
                     let mut timings = CvStageTimingsMs::default();
                     let rgb = compute_frame.image.as_ref();
-                    let det = detector.detect_timed(rgb, &mut timings);
-                    let laser = detect_laser_spot_timed(rgb, &mut timings).map(to_protocol_point);
+                    let (det, laser_pt) = detector.detect_frame_timed(rgb, &mut timings);
+                    let laser = laser_pt.map(to_protocol_point);
                     timings.worker_total = elapsed_ms(t_worker);
                     (detector, det, laser, timings)
                 })
@@ -1583,5 +2073,70 @@ mod tests {
 
         let laser = detect_laser_spot(&frame).expect("red laser spot should be detected");
         assert!((laser.x - 612.0).hypot(laser.y - 298.0) < 1.5);
+    }
+
+    #[test]
+    fn half_scale_bullseye_matches_full_scale_and_tracks_qr_roi_across_frames() {
+        let mut target_rgb = load_target_image("").expect("embedded target.png should load");
+        ensure_decodable_mock_fiducial_qr(&mut target_rgb);
+
+        let mut detector = TargetDetector::new();
+        let unwarped = detector.detect(&target_rgb);
+        let unwarped_center = unwarped.target.expect("unwarped bullseye");
+
+        let mut prev_x = -0.30_f64;
+        for step in 0..4 {
+            let pose = WallTargetPose {
+                x_m: prev_x,
+                y_m: -0.22,
+                wall_distance_m: 2.0,
+                card_size_m: 0.95,
+                wall_yaw_rad: 0.18,
+                wall_pitch_rad: 0.16,
+                camera_roll_rad: 0.04,
+            };
+            prev_x += 0.08;
+
+            let (mut frame, truth_px) = render_planar_wall_frame(
+                &target_rgb,
+                1280,
+                720,
+                100.0,
+                &pose,
+                (f64::from(unwarped_center.x), f64::from(unwarped_center.y)),
+            );
+            draw_filled_circle_mut(&mut frame, (600 + step * 10, 310), 4, Rgb([255, 0, 0]));
+
+            let mut timings = super::CvStageTimingsMs::default();
+            let (det, laser) = detector.detect_frame_timed(&frame, &mut timings);
+            let center = det
+                .target
+                .expect("half-scale bullseye should detect target");
+            assert!(
+                det.qr_confirmed,
+                "QR confirmation should stay locked on step {step}"
+            );
+            assert!(
+                laser.is_some(),
+                "fused laser scan should detect spot on step {step}"
+            );
+
+            let full_bt_img = super::build_full_res_cleaned_gray(
+                &image::imageops::grayscale(&frame),
+                &[],
+                &mut 0.0,
+            );
+            let mut bt_dummy = super::BullseyeBranchTimings::default();
+            let (full_center, _) =
+                super::detect_bullseye_at_scale(&full_bt_img, 1.0, 0.0, &mut bt_dummy)
+                    .expect("full-scale bullseye reference");
+            let scale_diff = (center.x - full_center.x).hypot(center.y - full_center.y);
+            assert!(
+                scale_diff < 1.0,
+                "half-scale center {center:?} diverged from full-scale {full_center:?} by {scale_diff:.3}px"
+            );
+            let truth_err = (center.x - truth_px.0).hypot(center.y - truth_px.1);
+            assert!(truth_err < 5.0);
+        }
     }
 }

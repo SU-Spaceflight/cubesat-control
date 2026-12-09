@@ -499,15 +499,19 @@ pub fn render_planar_wall_frame(
     if let Some(h_inv) = homography.try_inverse() {
         let tex_limit_x = target_rgb.width().saturating_sub(1);
         let tex_limit_y = target_rgb.height().saturating_sub(1);
+        let step_x = h_inv * Vector3::new(1.0, 0.0, 0.0);
 
         for py in min_y..=max_y {
+            let mut q = h_inv * Vector3::new(f64::from(min_x) + 0.5, f64::from(py) + 0.5, 1.0);
             for px in min_x..=max_x {
-                let q = h_inv * Vector3::new(f64::from(px) + 0.5, f64::from(py) + 0.5, 1.0);
-                if q.z <= 1e-6 {
+                let q_curr = q;
+                q += step_x;
+                if q_curr.z <= 1e-6 {
                     continue;
                 }
-                let tu = q.x / q.z;
-                let tv = q.y / q.z;
+                let inv_z = 1.0 / q_curr.z;
+                let tu = q_curr.x * inv_z;
+                let tv = q_curr.y * inv_z;
                 if tu < 0.0 || tv < 0.0 || tu >= tex_w - 1.0 || tv >= tex_h - 1.0 {
                     continue;
                 }
@@ -629,6 +633,8 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
         f64::from(target_rgb.height()) * 0.5,
     );
 
+    let target_arc = Arc::new(target_rgb);
+
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_millis(33));
         let mut tick_counter: f64 = 0.0;
@@ -654,35 +660,44 @@ pub fn spawn_camera_feed(tx: watch::Sender<RawFrame>, test_image_path: &str) -> 
                 camera_roll_rad: 0.06 * (tick_counter * 0.25).sin(),
             };
 
-            let (mut canvas, _) = render_planar_wall_frame(
-                &target_rgb,
-                canvas_width,
-                canvas_height,
-                100.0,
-                &pose,
-                tex_center,
-            );
+            let card_ref = Arc::clone(&target_arc);
+            let tick = tick_counter;
+            let f_num = frame_count;
+            let Ok(canvas) = tokio::task::spawn_blocking(move || {
+                let (mut canvas, _) = render_planar_wall_frame(
+                    &card_ref,
+                    canvas_width,
+                    canvas_height,
+                    100.0,
+                    &pose,
+                    tex_center,
+                );
 
-            let cycle = frame_count % 300;
-            #[allow(clippy::match_same_arms)]
-            let laser_visible = match cycle {
-                50 | 51 => false,
-                80 => false,
-                110..=140 => cycle % 4 < 2,
-                180..=220 => false,
-                _ => true,
+                let cycle = f_num % 300;
+                #[allow(clippy::match_same_arms)]
+                let laser_visible = match cycle {
+                    50 | 51 => false,
+                    80 => false,
+                    110..=140 => cycle % 4 < 2,
+                    180..=220 => false,
+                    _ => true,
+                };
+
+                if laser_visible {
+                    let laser_x =
+                        180.0f64.mul_add((tick * 0.9).cos(), f64::from(canvas_width) / 2.0) as i32;
+                    let laser_y =
+                        90.0f64.mul_add((tick * 0.9).sin(), f64::from(canvas_height) * 0.42) as i32;
+
+                    draw_filled_circle_mut(&mut canvas, (laser_x, laser_y), 4, Rgb([255, 0, 0]));
+                }
+                canvas
+            })
+            .await
+            else {
+                warn!("Mock camera render task failed");
+                continue;
             };
-
-            if laser_visible {
-                let laser_x = 180.0f64
-                    .mul_add((tick_counter * 0.9).cos(), f64::from(canvas_width) / 2.0)
-                    as i32;
-                let laser_y = 90.0f64
-                    .mul_add((tick_counter * 0.9).sin(), f64::from(canvas_height) * 0.42)
-                    as i32;
-
-                draw_filled_circle_mut(&mut canvas, (laser_x, laser_y), 4, Rgb([255, 0, 0]));
-            }
 
             let frame = RawFrame {
                 image: Arc::new(canvas),

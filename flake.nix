@@ -52,13 +52,20 @@
         ;
     };
 
-    mkTargetEnvAttrs = lib: target: muslPkgs: let
+    mkTargetEnvAttrs = {
+      lib,
+      target,
+      muslPkgs,
+      targetCpu ? null,
+    }: let
       targetUnderscore = builtins.replaceStrings ["-"] ["_"] target;
       targetUpper = lib.toUpper targetUnderscore;
       prefix = "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}";
     in {
       "CARGO_TARGET_${targetUpper}_LINKER" = "${prefix}cc";
-      "CARGO_TARGET_${targetUpper}_RUSTFLAGS" = "-C target-feature=+crt-static";
+      "CARGO_TARGET_${targetUpper}_RUSTFLAGS" =
+        "-C target-feature=+crt-static"
+        + lib.optionalString (targetCpu != null) " -C target-cpu=${targetCpu}";
       "CC_${targetUnderscore}" = "${prefix}cc";
       "AR_${targetUnderscore}" = "${prefix}ar";
     };
@@ -73,6 +80,7 @@
       pname ? pkgName,
       binName ? pkgName,
       cargoFeatures ? [],
+      targetCpu ? null,
     }: let
       crateToml = builtins.fromTOML (builtins.readFile ./crates/${pkgName}/Cargo.toml);
       featureArgs =
@@ -87,7 +95,11 @@
         if rustTarget != nativeMuslTarget
         then "${muslPkgs.stdenv.cc}/bin/${muslPkgs.stdenv.cc.targetPrefix}strip"
         else "strip";
-      targetEnv = mkTargetEnvAttrs buildPkgs.lib rustTarget muslPkgs;
+      targetEnv = mkTargetEnvAttrs {
+        inherit (buildPkgs) lib;
+        target = rustTarget;
+        inherit muslPkgs targetCpu;
+      };
     in
       buildPkgs.rustPlatform.buildRustPackage ({
           inherit pname;
@@ -161,6 +173,7 @@
         pkgName = "cubesat-sat-control";
         pname = "cubesat-sat-control-rpi";
         cargoFeatures = ["enable_hardware"];
+        targetCpu = "cortex-a72";
       };
 
       cubesat-ground-control = mkStaticRustBin {
@@ -187,8 +200,16 @@
       hostTargetUnderscore = builtins.replaceStrings ["-"] ["_"] hostRustTarget;
       hostCc = "${env.pkgs.stdenv.cc}/bin/cc";
       hostAr = "${env.pkgs.stdenv.cc}/bin/ar";
-      nativeTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.nativeMuslTarget env.nativeMuslPkgs;
-      crossTargetEnv = mkTargetEnvAttrs env.pkgs.lib env.crossMuslTarget env.crossMuslPkgs;
+      nativeTargetEnv = mkTargetEnvAttrs {
+        inherit (env.pkgs) lib;
+        target = env.nativeMuslTarget;
+        muslPkgs = env.nativeMuslPkgs;
+      };
+      crossTargetEnv = mkTargetEnvAttrs {
+        inherit (env.pkgs) lib;
+        target = env.crossMuslTarget;
+        muslPkgs = env.crossMuslPkgs;
+      };
       # Expose prefixed musl compiler binaries on PATH without nix-support/setup-hook
       # (which would otherwise overwrite global CC/LD/NIX_CFLAGS_COMPILE in `nix develop`).
       muslToolsPath = env.pkgs.runCommand "cubesat-musl-toolchains-bin" {} ''

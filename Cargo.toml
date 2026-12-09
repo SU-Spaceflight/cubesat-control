@@ -40,3 +40,7 @@ panic_in_result_fn = "warn"
 panic = "warn"
 exit = "warn"
 as_conversions = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
