@@ -109,6 +109,24 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract Annotated Tag Message
+        run: |
+          tag_ref="refs/tags/${GITHUB_REF_NAME}"
+          git fetch --no-tags --force origin "${tag_ref}:${tag_ref}"
+          : > RELEASE_NOTES.md
+          if [ "$(git cat-file -t "$tag_ref" 2>/dev/null)" = "tag" ]; then
+            subject="$(git for-each-ref --format='%(contents:subject)' "$tag_ref")"
+            body="$(git for-each-ref --format='%(contents:body)' "$tag_ref")"
+            if [ -n "$body" ]; then
+              printf '%s\n\n%s\n' "$subject" "$body" > RELEASE_NOTES.md
+            elif [ -n "$subject" ]; then
+              printf '%s\n' "$subject" > RELEASE_NOTES.md
+            fi
+          fi
+          cat RELEASE_NOTES.md
+
       - name: Download Release Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -126,6 +144,7 @@ jobs:
           files: |
             cubesat-*-control-*.tar.gz
             SHA256SUMS
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
